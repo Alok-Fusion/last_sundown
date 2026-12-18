@@ -290,6 +290,8 @@ export function createTown(scene, quality = 'high') {
 
   const E = Math.PI / 2; // west-side buildings turn to face +X, towards the street
   const W = -Math.PI / 2; // east-side buildings face -X
+  const S = 0; // faces +Z
+  const N = Math.PI; // faces -Z
   // ---- Main Street, south to north (the original block sits around the Sheriff's office).
   building({ x: -12, z: -38, face: E, W: 10, D: 12, H: 5.5, name: 'GENERAL STORE', style: 'hipped' });
   building({ x: -12, z: -18, face: E, W: 13, D: 14, H: 7.2, F: 1.6, name: 'SALOON', two: true, style: 'lshape' });
@@ -305,8 +307,6 @@ export function createTown(scene, quality = 'high') {
   building({ x: -38, z: 4, face: S - 0.12, W: 8, D: 9, H: 4.5, style: 'gable' });
   building({ x: 35, z: -24, face: W - 0.18, W: 8, D: 8.5, H: 4.2, style: 'gable', paint: true });
   building({ x: 38, z: 12, face: W + 0.1, W: 9, D: 13, H: 5.4, style: 'church', paint: true, name: 'CHAPEL' });
-  const S = 0; // faces +Z
-  const N = Math.PI; // faces -Z
   [
     [-12, -58, 9, 5.2, 'BARBER'], [-12, -77, 11, 6.8, 'BOARDING HOUSE', true], [-12, -97, 8, 5, 'ASSAY OFFICE'],
     [12, -54, 10, 5.4, 'JAIL'], [12, -74, 9, 5, 'DOCTOR'], [12, -95, 12, 6, 'FEED & SEED'],
