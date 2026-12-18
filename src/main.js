@@ -1,0 +1,1592 @@
+import * as THREE from 'three';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { GTAOPass } from 'three/addons/postprocessing/GTAOPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+
+import { createTerrain, heightAt, slopeAt, riverDist, RIVER_HALF, forestMask, mesaMask, townDist } from './terrain.js';
+import { setTextureQuality, whenTexturesReady } from './textures.js';
+import { Environment } from './environment.js';
+import { createVegetation, windU } from './vegetation.js';
+import { buildRider, buildHorse, buildModelHorse, GAIT_SPEEDS } from './characters.js';
+import { Audio } from './audio.js';
+import { buildSculptedHorse } from './horse.js';
+import { loadHorseModel } from './horseModel.js';
+import { HoofDust } from './dust.js';
+import { createTown } from './town.js';
+import { Combat } from './combat.js';
+import { Duel } from './duel.js';
+import { Missions } from './missions.js';
+import { createRiver } from './water.js';
+import { Weather } from './weather.js';
+import { Shop, SHOPS, LOOKS, COATS } from './shop.js';
+import { Law } from './law.js';
+import { Quests } from './quests.js';
+import { UI } from './ui.js';
+import { WEAPONS } from './combat.js';
+import { Wildlife } from './wildlife.js';
+import { bridgeHeight, roadDist } from './roads.js';
+
+const $ = (id) => document.getElementById(id);
+
+const SETTINGS_KEY = 'last-sundown-settings-v1';
+let savedSettings = null;
+try {
+  savedSettings = JSON.parse(localStorage.getItem(SETTINGS_KEY));
+} catch {
+  savedSettings = null;
+}
+
+// ---------------------------------------------------------------- renderer
+const AA = new URLSearchParams(location.search).get('aa') !== '0';
+const renderer = new THREE.WebGLRenderer({ antialias: AA, powerPreference: 'high-performance' });
+// Integrated GPUs get a lighter profile. Override with ?q=high, ?q=med, or ?q=low.
+const glInfo = renderer.getContext().getExtension('WEBGL_debug_renderer_info');
+const gpuName = glInfo ? renderer.getContext().getParameter(glInfo.UNMASKED_RENDERER_WEBGL) : '';
+const qParam = new URLSearchParams(location.search).get('q');
+let quality = ['low', 'med', 'high'].includes(qParam)
+  ? qParam
+  : ['low', 'med', 'high'].includes(savedSettings?.quality)
+    ? savedSettings.quality
+    : (/Intel|UHD|Iris|Mali|Adreno|PowerVR|SwiftShader/i.test(gpuName) ? 'low' : 'high');
+setTextureQuality(quality);
+const MAX_RATIO = 1; // 1 CSS pixel per pixel: at 1.25x display scaling the GTX 1650 dropped below 60 fps in town
+let pixelRatio = MAX_RATIO;
+renderer.setPixelRatio(pixelRatio);
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 0.5;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(55, window.innerWidth / window.innerHeight, 0.1, 6000);
+
+// ---------------------------------------------------------------- post (allocated only when enabled)
+let rt = null;
+let composer = null;
+let renderPass = null;
+let gtao = null;
+let bloom = null;
+let outputPass = null;
+let grade = null;
+let gtaoEnabled = false; // O toggles; costly on laptops
+
+const GRADE_SHADER = {
+  uniforms: { tDiffuse: { value: null }, uTime: { value: 0 }, uRes: { value: new THREE.Vector2() } },
+  vertexShader: `varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }`,
+  fragmentShader: /* glsl */ `
+    uniform sampler2D tDiffuse; uniform float uTime; uniform vec2 uRes; varying vec2 vUv;
+    void main() {
+      vec3 c = texture2D(tDiffuse, vUv).rgb;
+      c = mix(c, c * c * (3.0 - 2.0 * c), 0.22);
+      float l = dot(c, vec3(0.299, 0.587, 0.114));
+      c += vec3(0.025, 0.008, -0.018) * smoothstep(0.35, 1.0, l);
+      c += vec3(-0.01, 0.0, 0.018) * (1.0 - smoothstep(0.0, 0.35, l));
+      vec2 d = vUv - 0.5;
+      c *= mix(0.7, 1.0, smoothstep(0.85, 0.2, length(d * vec2(1.0, 0.8))));
+      float n = fract(sin(dot(vUv * uRes + fract(uTime) * 61.0, vec2(12.9898, 78.233))) * 43758.5453);
+      c += (n - 0.5) * 0.022;
+      gl_FragColor = vec4(c, 1.0);
+    }`,
+};
+
+function disposePostProcessing() {
+  if (gtao) { gtao.dispose(); gtao = null; }
+  if (bloom) { bloom.dispose(); bloom = null; }
+  if (outputPass) { outputPass.dispose(); outputPass = null; }
+  if (grade) { grade.dispose(); grade = null; }
+  if (renderPass) { renderPass.dispose?.(); renderPass = null; }
+  if (composer) { composer.dispose(); composer = null; }
+  if (rt) { rt.dispose(); rt = null; }
+}
+
+function syncPostProcessing() {
+  disposePostProcessing();
+  const vig = $('vignette');
+  if (vig) vig.style.display = quality === 'low' ? '' : 'none';
+  if (quality === 'low') return;
+
+  const w = window.innerWidth;
+  const h = window.innerHeight;
+  rt = new THREE.WebGLRenderTarget(w, h, {
+    type: THREE.HalfFloatType,
+    samples: quality === 'high' ? 2 : 0,
+  });
+  composer = new EffectComposer(renderer, rt);
+  composer.setPixelRatio(pixelRatio);
+  renderPass = new RenderPass(scene, camera);
+  composer.addPass(renderPass);
+  if (gtaoEnabled) {
+    gtao = new GTAOPass(scene, camera, w, h);
+    gtao.updateGtaoMaterial({ radius: 1.4, distanceExponent: 1.5, thickness: 2, scale: 1, samples: 12 });
+    gtao.blendIntensity = 0.85;
+    composer.addPass(gtao);
+  }
+  if (quality === 'high') {
+    bloom = new UnrealBloomPass(new THREE.Vector2(w, h), 0.12, 0.5, 2.5);
+    composer.addPass(bloom);
+  }
+  outputPass = new OutputPass();
+  composer.addPass(outputPass);
+  grade = new ShaderPass(GRADE_SHADER);
+  grade.uniforms.uRes.value.set(w, h);
+  composer.addPass(grade);
+}
+
+syncPostProcessing();
+
+// ---------------------------------------------------------------- world
+let env, terrain, veg, rider, horse, hoofDust, town, combat, duel, missions, river, weather, shop, law, quests, ui;
+let duelSource = null;
+let river2, wildlife;
+// Ground height including bridge decks.
+const groundAt = (x, z) => Math.max(heightAt(x, z), bridgeHeight(x, z));
+const SAVE_KEY = 'last-sundown-save-v1';
+const state = { owned: [], look: 'look_default', coat: 'coat_bay', weapon: 'revolver', autoAim: true };
+let restored = false;
+let colliders = [];
+let dustAcc = 0;
+const audio = new Audio();
+if (typeof savedSettings?.volume === 'number') audio.setVolume(savedSettings.volume);
+
+async function buildWorld() {
+  env = new Environment(renderer, scene, quality);
+  terrain = createTerrain(quality);
+  scene.add(terrain);
+  river = createRiver(scene, quality);
+  river2 = createRiver(scene, quality, 'south');
+  for (const m of [terrain, river.mesh, river2.mesh]) {
+    m.updateMatrixWorld(true);
+    m.matrixAutoUpdate = false;
+    m.matrixWorldAutoUpdate = false;
+  }
+  veg = createVegetation(scene, quality);
+  town = createTown(scene, quality);
+  weather = new Weather({ scene, env, audio, terrainUniforms: terrain.userData.uniforms, river, town, quality });
+  colliders = town.colliders;
+  hoofDust = new HoofDust(scene, quality === 'high' ? 500 : 300);
+  wildlife = new Wildlife(scene, quality);
+  rider = buildRider({ ...LOOKS.look_default, seed: 4242, longGuns: true });
+  scene.add(rider.root);
+
+  // Sculpted, skinned horse built in code (src/horse.js), or the earlier rigged model with ?horse=model.
+  if (new URLSearchParams(location.search).get('horse') === 'model') {
+    try {
+      horse = buildModelHorse(await loadHorseModel());
+    } catch {
+      horse = buildSculptedHorse();
+    }
+  } else horse = buildSculptedHorse({ color: COATS.coat_bay });
+  horse.root.rotation.order = 'YXZ';
+  scene.add(horse.root);
+
+  combat = new Combat({ scene, camera, audio, dust: hoofDust });
+  combat.onHit = (hit) => {
+    if (hit?.npc?.isAnimal && hit.killed) {
+      missions.money += 12;
+      missions.updateMoney();
+      missions.toast('Clean kill. <b>+$12</b> for the deer pelt.', 2200);
+    }
+    if (hit?.npc?.isCivilian) law.crime(hit.killed ? 'kill' : 'shot');
+    else if (hit?.npc?.isLaw) law.crime(hit.killed ? 'lawman' : 'shot');
+  };
+  duel = new Duel({ camera, audio });
+  missions = new Missions({ scene, town, audio, combat, getHorseRoot: () => horse.root });
+  missions.onChange = saveGame;
+  law = new Law({ scene, town, audio });
+  law.toast = (m) => missions.toast(m, 4200);
+  law.onChange = saveGame;
+  quests = new Quests({ scene, town, audio, toast: (m, ms) => missions.toast(m, ms), onChange: saveGame, getHorseRoot: () => horse.root });
+  ui = new UI({
+    town: () => town,
+    quests: () => quests,
+    missions: () => missions,
+    law: () => law,
+    state: () => state,
+    combat: () => combat,
+    playerPos: () => (player.mounted ? steed.pos : player.pos),
+    playerYaw: () => (player.mounted ? steed.yaw : player.yaw),
+    horsePos: () => steed.pos,
+    toggleAutoAim: () => {
+      state.autoAim = !state.autoAim;
+      missions.toast(`Auto-aim ${state.autoAim ? 'on' : 'off'}`);
+      showAutoAim();
+      saveGame();
+    },
+  });
+  shop = new Shop({
+    getState: () => ({ money: missions.money, owned: state.owned, look: state.look, coat: state.coat, weapon: combat.weapon }),
+    buy: (it) => {
+      missions.money -= it.price;
+      if (!it.repeatable) state.owned.push(it.id);
+      missions.updateMoney();
+      applyUpgrades();
+      if (it.id === 'tonic' || it.id === 'bandage') {
+        combat.health = combat.maxHealth;
+        $('hurt').style.opacity = '0';
+      } else if (it.id === 'ammo_box') {
+        for (const k of Object.keys(combat.ammoBy)) combat.ammoBy[k] = WEAPONS[k].mag;
+        combat.steady = 1;
+      } else if (it.id === 'oats') {
+        steed.stamina = 1;
+        steed.winded = false;
+      }
+      saveGame();
+    },
+    equip: (it) => {
+      if (it.kind === 'look') setLook(it.id);
+      else if (it.kind === 'coat') setCoat(it.id);
+      else if (it.kind === 'weapon') selectWeapon(it.id.slice(2));
+      saveGame();
+    },
+    audio,
+  });
+
+  // Compile every shader now (including hidden vegetation chunks, a camp and gun effects)
+  // so nothing stutters the first time it comes into view.
+  const cleanup = missions.prewarm(town.spawn.clone().add(new THREE.Vector3(0, 0, 8)));
+  const hidden = [];
+  scene.traverse((o) => {
+    if (!o.visible) {
+      hidden.push(o);
+      o.visible = true;
+    }
+  });
+  camera.position.set(0, 20, 30);
+  camera.lookAt(0, 0, 0);
+  try {
+    await renderer.compileAsync(scene, camera);
+  } catch {
+    renderer.compile(scene, camera);
+  }
+  await whenTexturesReady();
+  // One real frame with everything visible uploads all textures and fills the shadow map.
+  renderer.render(scene, camera);
+  camera.position.set(0, 3, -20);
+  camera.lookAt(0, 2, 20);
+  renderer.render(scene, camera);
+  hidden.forEach((o) => (o.visible = false));
+  cleanup();
+}
+
+// ---------------------------------------------------------------- state
+const player = { pos: new THREE.Vector3(1.5, 0, -8), yaw: Math.PI, yawRate: 0, vx: 0, vz: 0, speed: 0, mounted: false, stepPhase: 0 };
+const steed = {
+  pos: new THREE.Vector3(4.2, 0, -4),
+  yaw: Math.PI,
+  speed: 0,
+  level: 0,
+  cruise: 2, // gait W rides at: 1 walk, 2 trot, 3 canter
+  winded: false,
+  stamina: 1,
+  yawRate: 0,
+  pitch: 0,
+  roll: 0,
+  called: false,
+};
+const cam = { yaw: 0, pitch: 0.16, dist: 4.2, distMounted: 7, zoom: 1, lastMouse: 0, pos: new THREE.Vector3(), vel: new THREE.Vector3(), focus: new THREE.Vector3(), colDist: 7, aimK: 0 };
+const fight = { aimHeld: false, aimToggle: false, lastShot: -9, dead: false, deadT: 0, timeScale: 1 };
+
+const keys = new Set();
+let locked = false;
+let started = false;
+let paused = false;
+let showFps = false;
+let lastPointerUnlockAt = 0;
+
+const QUALITY_INFO = {
+  low: '256×256 terrain · 512px textures & shadows · Direct render',
+  med: '360×360 terrain · 1024px textures & shadows · Color grade',
+  high: '640×640 terrain · 2048px textures & shadows · Bloom & MSAA',
+};
+
+function saveSettings() {
+  try {
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify({ quality, volume: audio.volume }));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function renderPauseUI() {
+  const el = $('pause');
+  if (!el) return;
+  for (const btn of el.querySelectorAll('[data-quality]')) {
+    btn.classList.toggle('active', btn.dataset.quality === quality);
+  }
+  const tag = $('pauseQualTag');
+  if (tag) tag.textContent = quality.toUpperCase();
+  const desc = $('pauseQualDesc');
+  if (desc) desc.textContent = QUALITY_INFO[quality] || '';
+  const vol = $('pauseVol');
+  const volPct = Math.round(audio.volume * 100);
+  if (vol) vol.value = String(volPct);
+  const volLabel = $('pauseVolLabel');
+  if (volLabel) volLabel.textContent = `${volPct}%`;
+  const aimBtn = $('pauseAimBtn');
+  if (aimBtn) aimBtn.textContent = `Auto-aim: ${state.autoAim ? 'ON' : 'OFF'}`;
+  const fpsBtn = $('pauseFpsBtn');
+  if (fpsBtn) fpsBtn.textContent = `FPS HUD: ${showFps ? 'ON' : 'OFF'}`;
+  const saveBtn = $('pauseSaveBtn');
+  if (saveBtn) {
+    saveBtn.style.display = started ? '' : 'none';
+    saveBtn.textContent = 'Save Game';
+  }
+}
+
+function setPaused(v) {
+  paused = !!v;
+  keys.clear();
+  fight.aimHeld = false;
+  dragging = false;
+  if (paused && document.pointerLockElement === renderer.domElement) {
+    document.exitPointerLock?.();
+  }
+  $('pause')?.classList.toggle('show', paused);
+  if (paused) renderPauseUI();
+}
+
+async function setQuality(next) {
+  if (!['low', 'med', 'high'].includes(next) || next === quality) return;
+  quality = next;
+  if (quality === 'low') gtaoEnabled = false;
+  setTextureQuality(quality);
+  if (env) env.setQuality(quality);
+  if (terrain) {
+    const prevU = terrain.userData.uniforms;
+    const nextTerrain = createTerrain(quality);
+    nextTerrain.userData.uniforms.uWet.value = prevU.uWet.value;
+    nextTerrain.userData.uniforms.uRain.value = prevU.uRain.value;
+    nextTerrain.userData.uniforms.uRainT.value = prevU.uRainT.value;
+    nextTerrain.userData.uniforms.uStorm.value = prevU.uStorm.value;
+    nextTerrain.updateMatrixWorld(true);
+    nextTerrain.matrixAutoUpdate = false;
+    nextTerrain.matrixWorldAutoUpdate = false;
+    scene.remove(terrain);
+    terrain.geometry.dispose();
+    terrain.material.dispose();
+    terrain = nextTerrain;
+    scene.add(terrain);
+    if (weather) weather.terrainU = terrain.userData.uniforms;
+  }
+  syncPostProcessing();
+  await whenTexturesReady();
+  saveSettings();
+  renderPauseUI();
+}
+
+const posterOpen = () => missions && missions.state === 'poster';
+
+window.addEventListener('keydown', (e) => {
+  const k = e.code;
+  if (paused) {
+    if (k === 'Escape') setPaused(false);
+    return;
+  }
+  if (!started) return;
+  if (shop && shop.open) {
+    if (/^Digit[1-9]$/.test(k)) {
+      const msg = shop.choose(Number(k.slice(5)) - 1);
+      if (msg) missions.toast(msg);
+    }
+    if (k === 'KeyX' || k === 'Escape' || k === 'KeyE') shop.close();
+    return;
+  }
+  if (k === 'Escape') {
+    if (performance.now() - lastPointerUnlockAt < 180) return;
+    if (ui.open) {
+      ui.toggleMap(false);
+      ui.toggleInfo(false);
+    } else if (posterOpen()) {
+      missions.closePoster();
+    } else if (!fight.dead && !duel.active && !quests.dialogue) {
+      setPaused(true);
+    }
+    return;
+  }
+  if (keys.has(k)) return;
+  keys.add(k);
+  if (fight.dead || duel.active) return;
+  if (quests.dialogue) {
+    if (k === 'KeyE' || k === 'Space' || k === 'Enter') quests.advanceDialogue();
+    return;
+  }
+  if (k === 'KeyM') ui.toggleMap();
+  if (k === 'KeyI') ui.toggleInfo();
+  if (ui.open) {
+    if (k === 'Escape' || k === 'KeyX') ui.toggleMap(false), ui.toggleInfo(false);
+    return;
+  }
+  if (k === 'Digit1') selectWeapon('revolver');
+  if (k === 'Digit2') selectWeapon('rifle');
+  if (k === 'Digit3') selectWeapon('shotgun');
+  if (k === 'KeyT') ui.g.toggleAutoAim();
+  if (k === 'KeyB') {
+    const msg = law.bribe(missions, player.mounted ? steed.pos : player.pos);
+    if (msg) missions.toast(msg);
+  }
+  if (posterOpen()) {
+    if (k === 'KeyE') missions.interact(player.pos, steed.pos);
+    if (k === 'KeyX' || k === 'Escape') missions.closePoster();
+    return;
+  }
+  if (k === 'KeyE') {
+    const at = player.mounted ? steed.pos : player.pos;
+    const shopName = nearShop(at);
+    const sheriff = town.fronts.SHERIFF;
+    if (quests.interact(at, steed.pos)) {
+      // a conversation or quest item
+    } else if (missions.interact(at, steed.pos)) {
+      // handled by the bounty system
+    } else if (law.bounty > 0 && sheriff && Math.hypot(sheriff.x - at.x, sheriff.z - at.z) < 3.4) {
+      missions.toast(law.payOff(missions));
+    } else if (shopName && !player.mounted) shop.show(shopName);
+    else toggleMount();
+  }
+  if (k === 'KeyH') whistle();
+  if (k === 'KeyR') combat.reload();
+  if (k === 'KeyF') fight.aimToggle = !fight.aimToggle;
+  if (k === 'BracketLeft') weather.shiftTime(-1);
+  if (k === 'BracketRight') weather.shiftTime(1);
+  if (k === 'KeyK') weather.set(['clear', 'cloudy', 'rain', 'storm', 'dust'][(['clear', 'cloudy', 'rain', 'storm', 'dust'].indexOf(weather.name) + 1) % 5]);
+  if (k === 'KeyO') {
+    if (quality === 'low') {
+      missions.toast('Ambient occlusion is disabled on Low quality');
+    } else {
+      gtaoEnabled = !gtaoEnabled;
+      syncPostProcessing();
+      missions.toast(`Ambient occlusion ${gtaoEnabled ? 'on' : 'off'}`);
+    }
+  }
+  if (k === 'F3') {
+    showFps = !showFps;
+    $('fps').style.display = showFps ? 'block' : 'none';
+    e.preventDefault();
+  }
+  if (player.mounted && k === 'KeyC') steed.cruise = steed.cruise >= 3 ? 1 : steed.cruise + 1;
+});
+window.addEventListener('keyup', (e) => keys.delete(e.code));
+window.addEventListener('blur', () => {
+  keys.clear();
+  fight.aimHeld = false;
+});
+
+const overlay = $('overlay');
+// Pointer lock is refused in some embedded browsers; fall back to drag-to-look.
+let dragLook = false;
+let dragging = false;
+function lockPointer() {
+  if (dragLook) return;
+  try {
+    const p = renderer.domElement.requestPointerLock();
+    if (p && p.catch) p.catch(() => (dragLook = true));
+  } catch {
+    dragLook = true;
+  }
+}
+function startGame() {
+  if (!missions) return;
+  audio.start();
+  if (!started && restored) missions.toast(`Welcome back. <b>$${missions.money}</b> in your purse.`);
+  started = true;
+  overlay.classList.add('hidden');
+  lockPointer();
+}
+overlay.addEventListener('click', startGame);
+$('playBtn')?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  startGame();
+});
+$('titleSettingsBtn')?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  setPaused(true);
+});
+renderer.domElement.addEventListener('contextmenu', (e) => e.preventDefault());
+renderer.domElement.addEventListener('mousedown', (e) => {
+  if (paused) return;
+  dragging = true;
+  if (started && !locked) lockPointer();
+  if (!started || fight.dead) return;
+  if (e.button === 2) fight.aimHeld = true;
+  if (e.button === 0) {
+    if (duel.active) duel.onClick();
+    else if (combat.steadyOn) combat.mark(allTargets());
+    else if (!posterOpen() && !ui.open && !quests.dialogue && !shop.open) shoot();
+  }
+});
+window.addEventListener('mouseup', (e) => {
+  dragging = false;
+  if (e.button === 2) fight.aimHeld = false;
+});
+document.addEventListener('pointerlockchange', () => {
+  const wasLocked = locked;
+  locked = document.pointerLockElement === renderer.domElement;
+  overlay.classList.toggle('hidden', locked || started);
+  if (wasLocked && !locked && started && !paused && !shop?.open && !ui?.open && !posterOpen() && !quests?.dialogue && !duel?.active && !fight.dead) {
+    lastPointerUnlockAt = performance.now();
+    setPaused(true);
+  }
+});
+document.addEventListener('mousemove', (e) => {
+  if (paused) return;
+  if (duel && duel.active) {
+    duel.onMouse(e.movementX, e.movementY);
+    return;
+  }
+  if (!locked && !(dragLook && dragging)) return;
+  const sens = cam.aimK > 0.5 ? 0.55 : 1;
+  cam.yaw -= e.movementX * 0.0022 * sens;
+  cam.pitch = THREE.MathUtils.clamp(cam.pitch + e.movementY * 0.0019 * sens, -0.5, 1.25);
+  cam.lastMouse = performance.now();
+});
+window.addEventListener('wheel', (e) => {
+  if (paused) return;
+  cam.zoom = THREE.MathUtils.clamp(cam.zoom + Math.sign(e.deltaY) * 0.12, 0.55, 2.2);
+});
+
+function mountRider() {
+  player.mounted = true;
+  player.vx = 0;
+  player.vz = 0;
+  player.speed = 0;
+  player.yawRate = 0;
+  steed.called = false;
+  scene.remove(rider.root);
+  horse.saddleAnchor.add(rider.root);
+  rider.root.position.set(0, 0.02, 0);
+  rider.root.rotation.set(0, 0, 0);
+  steed.level = 0;
+  audio.mount();
+}
+
+function dismountRider() {
+  player.mounted = false;
+  player.vx = 0;
+  player.vz = 0;
+  player.speed = 0;
+  player.yawRate = 0;
+  horse.saddleAnchor.remove(rider.root);
+  scene.add(rider.root);
+  const left = new THREE.Vector3(Math.cos(steed.yaw), 0, -Math.sin(steed.yaw));
+  player.pos.copy(steed.pos).addScaledVector(left, 1.1);
+  player.yaw = steed.yaw;
+  steed.level = 0;
+  audio.mount();
+}
+
+function toggleMount() {
+  if (player.mounted) dismountRider();
+  else if (player.pos.distanceTo(steed.pos) < 3.2) mountRider();
+}
+
+function whistle() {
+  audio.whistle();
+  if (!player.mounted) steed.called = true;
+}
+
+// ---------------------------------------------------------------- upgrades & saving
+function nearShop(pos) {
+  for (const name of Object.keys(SHOPS)) {
+    const f = town.fronts[name];
+    if (f && Math.hypot(f.x - pos.x, f.z - pos.z) < 3.4) return name;
+  }
+  return null;
+}
+
+function applyUpgrades() {
+  const o = new Set(state.owned);
+  combat.spreadMul = o.has('barrel') ? 0.6 : 1;
+  combat.reloadTime = o.has('loader') ? 0.9 : 1.6;
+  combat.dmgMul = o.has('rounds') ? 1.4 : 1;
+  combat.steadyDrain = o.has('focus') ? 0.13 : 0.22;
+  combat.maxHealth = o.has('tonic') ? 130 : 100;
+  combat.health = Math.min(combat.health, combat.maxHealth);
+  combat.regenDelay = o.has('salve') ? 1.5 : 3;
+  combat.regenRate = o.has('salve') ? 36 : 18;
+  steed.drainMul = o.has('bloodline') ? 0.5 : 1;
+  GAIT_SPEEDS.gallop = o.has('shoes') ? 15 : 13;
+}
+
+function disposeHierarchy(root) {
+  if (!root) return;
+  const geometries = new Set();
+  const materials = new Set();
+  const textures = new Set();
+  const skeletons = new Set();
+  root.traverse((obj) => {
+    if (obj.geometry) geometries.add(obj.geometry);
+    if (obj.skeleton) skeletons.add(obj.skeleton);
+    if (obj.material) {
+      const list = Array.isArray(obj.material) ? obj.material : [obj.material];
+      for (const m of list) {
+        if (!m) continue;
+        materials.add(m);
+        for (const v of Object.values(m)) {
+          if (v && v.isTexture) textures.add(v);
+        }
+      }
+    }
+  });
+  for (const g of geometries) g.dispose();
+  for (const t of textures) t.dispose();
+  for (const m of materials) m.dispose();
+  for (const s of skeletons) s.dispose();
+}
+
+function setLook(id) {
+  if (!LOOKS[id]) return;
+  state.look = id;
+  const old = rider;
+  const parent = old.root.parent || scene;
+  rider = buildRider({ ...LOOKS[id], seed: 4242, longGuns: true });
+  rider.setWeapon(combat.weapon);
+  rider.root.position.copy(old.root.position);
+  rider.root.rotation.copy(old.root.rotation);
+  parent.remove(old.root);
+  disposeHierarchy(old.root);
+  parent.add(rider.root);
+}
+
+function setCoat(id) {
+  if (!COATS[id]) return;
+  state.coat = id;
+  const old = horse;
+  horse = buildSculptedHorse({ color: COATS[id] });
+  horse.root.rotation.order = 'YXZ';
+  horse.root.position.copy(old.root.position);
+  horse.root.rotation.copy(old.root.rotation);
+  if (player.mounted) {
+    old.saddleAnchor.remove(rider.root);
+    horse.saddleAnchor.add(rider.root);
+  }
+  if (missions.carriedBody) horse.root.add(missions.carriedBody);
+  if (quests?.carried) horse.root.add(quests.carried);
+  scene.remove(old.root);
+  disposeHierarchy(old.root);
+  scene.add(horse.root);
+}
+
+function saveGame() {
+  if (!missions || !weather || duel?.active || fight.dead) return;
+  const data = {
+    v: 1,
+    savedAt: Date.now(),
+    money: missions.money,
+    claimed: missions.claimed,
+    owned: state.owned,
+    look: state.look,
+    coat: state.coat,
+    health: Math.round(combat.health),
+    player: { x: player.pos.x, z: player.pos.z, yaw: player.yaw, mounted: player.mounted },
+    horse: { x: steed.pos.x, z: steed.pos.z, yaw: steed.yaw, stamina: steed.stamina, cruise: steed.cruise },
+    cam: { yaw: cam.yaw, zoom: cam.zoom },
+    day: weather.day,
+    weather: weather.name,
+    bounty: missions.serialize(),
+    weapon: combat.weapon,
+    autoAim: state.autoAim,
+    ammo: combat.ammoBy,
+    law: { bounty: law.bounty },
+    quests: quests.serialize(),
+  };
+  try {
+    localStorage.setItem(SAVE_KEY, JSON.stringify(data));
+  } catch {
+    // Storage full or blocked: the game still plays, it just won't remember.
+  }
+}
+
+function loadGame() {
+  let d = null;
+  try {
+    d = JSON.parse(localStorage.getItem(SAVE_KEY));
+  } catch {
+    d = null;
+  }
+  if (!d || d.v !== 1) return false;
+  missions.money = d.money ?? missions.money;
+  missions.claimed = d.claimed ?? missions.claimed;
+  state.owned = Array.isArray(d.owned) ? d.owned : [];
+  if (d.look && d.look !== state.look) setLook(d.look);
+  if (d.coat && d.coat !== state.coat) setCoat(d.coat);
+  applyUpgrades();
+  combat.health = Math.min(combat.maxHealth, d.health ?? combat.maxHealth);
+  if (d.player) {
+    player.pos.set(d.player.x, 0, d.player.z);
+    player.pos.y = heightAt(player.pos.x, player.pos.z);
+    player.yaw = d.player.yaw ?? player.yaw;
+  }
+  if (d.horse) {
+    steed.pos.set(d.horse.x, 0, d.horse.z);
+    steed.pos.y = heightAt(steed.pos.x, steed.pos.z);
+    steed.yaw = d.horse.yaw ?? steed.yaw;
+    steed.stamina = d.horse.stamina ?? 1;
+    steed.cruise = d.horse.cruise ?? 2;
+    horse.root.position.copy(steed.pos);
+    horse.root.rotation.set(0, steed.yaw, 0);
+  }
+  if (d.cam) {
+    cam.yaw = d.cam.yaw ?? cam.yaw;
+    cam.zoom = d.cam.zoom ?? 1;
+  }
+  if (typeof d.day === 'number') weather.day = d.day;
+  if (d.weather) {
+    weather.set(d.weather);
+    Object.assign(weather.cur, weather.target);
+  }
+  weather.lastElev = -99;
+  missions.restore(d.bounty);
+  quests.restore(d.quests);
+  if (d.law) law.bounty = d.law.bounty || 0;
+  if (typeof d.autoAim === 'boolean') state.autoAim = d.autoAim;
+  if (d.ammo) Object.assign(combat.ammoBy, d.ammo);
+  if (d.weapon && (d.weapon === 'revolver' || state.owned.includes('w_' + d.weapon))) {
+    combat.weapon = d.weapon;
+    state.weapon = d.weapon;
+    rider.setWeapon(d.weapon);
+  }
+  missions.updateMoney();
+  if (d.player?.mounted) mountRider();
+  return true;
+}
+
+// ---------------------------------------------------------------- helpers
+const _v = new THREE.Vector3();
+const _f = new THREE.Vector3();
+const _r = new THREE.Vector3();
+const _m = new THREE.Vector3();
+
+function wrapAngle(a) {
+  while (a > Math.PI) a -= Math.PI * 2;
+  while (a < -Math.PI) a += Math.PI * 2;
+  return a;
+}
+
+function blocked(x, z, r) {
+  for (const c of colliders) if (x > c.minX - r && x < c.maxX + r && z > c.minZ - r && z < c.maxZ + r) return true;
+  return false;
+}
+
+// Moves an entity along (dx,dz) unless the ground is too steep or a wall is in the way.
+function tryMove(pos, dx, dz, maxSlope, radius = 0.4) {
+  const nx = pos.x + dx;
+  const nz = pos.z + dz;
+  if (Math.hypot(nx, nz) > 880) return false;
+  if (slopeAt(nx, nz) > maxSlope && heightAt(nx, nz) > heightAt(pos.x, pos.z)) return false;
+  if (blocked(nx, nz, radius)) {
+    // Slide along walls.
+    if (!blocked(nx, pos.z, radius)) pos.x = nx;
+    else if (!blocked(pos.x, nz, radius)) pos.z = nz;
+    else return false;
+    return true;
+  }
+  pos.x = nx;
+  pos.z = nz;
+  return true;
+}
+
+const isAiming = () => (fight.aimHeld || fight.aimToggle) && !paused && !fight.dead && !duel.active && !posterOpen() && !(ui && ui.open) && !(quests && quests.dialogue);
+
+// ---------------------------------------------------------------- combat
+function allTargets() {
+  return [...missions.npcs, ...quests.hostiles, ...law.lawmen, ...town.folk, ...wildlife.targets];
+}
+function hostileTargets() {
+  return [...missions.npcs, ...quests.hostiles, ...(law.stars > 0 ? law.lawmen : [])].filter((n) => n.alive && n.state !== 'surrendered' && n.state !== 'duel');
+}
+
+function selectWeapon(id) {
+  if (id !== 'revolver' && !state.owned.includes('w_' + id)) {
+    missions.toast(`You don't own a ${WEAPONS[id].name}. The Gunsmith sells one.`);
+    return;
+  }
+  if (combat.setWeapon(id)) {
+    state.weapon = id;
+    rider.setWeapon(id);
+    missions.toast(WEAPONS[id].name, 1400);
+  }
+}
+
+// Auto-aim: while aiming, the view eases onto the nearest hostile near the crosshair.
+const _aim = new THREE.Vector3();
+const _aimFwd = new THREE.Vector3();
+const _bestDir = new THREE.Vector3();
+let aimWasOn = false;
+function autoAim(dt, aiming) {
+  if (!aiming || !state.autoAim) {
+    aimWasOn = aiming;
+    return;
+  }
+  camera.getWorldDirection(_aimFwd);
+  const range = combat.W.range;
+  let bestAng = Infinity;
+  let hasBest = false;
+  for (const n of hostileTargets()) {
+    _aim.set(n.pos.x, n.pos.y + 1.3, n.pos.z).sub(camera.position);
+    const d = _aim.length();
+    if (d > range) continue;
+    const ang = _aimFwd.angleTo(_aim);
+    if (ang < 0.26 && ang < bestAng) {
+      bestAng = ang;
+      _bestDir.copy(_aim).normalize();
+      hasBest = true;
+    }
+  }
+  if (hasBest) {
+    const yawT = Math.atan2(-_bestDir.x, -_bestDir.z);
+    const pitchT = Math.asin(-_bestDir.y);
+    // Snap most of the way when aiming starts, then gently track.
+    const k = !aimWasOn ? 0.85 : Math.min(1, dt * 7);
+    cam.yaw += wrapAngle(yawT - cam.yaw) * k;
+    cam.pitch += (THREE.MathUtils.clamp(pitchT, -0.5, 1.25) - cam.pitch) * k;
+  }
+  aimWasOn = aiming;
+}
+
+const _muzzleOut = new THREE.Vector3();
+function muzzlePos() {
+  rider.root.updateMatrixWorld(true);
+  return rider.muzzle.getWorldPosition(_muzzleOut);
+}
+
+function shoot() {
+  fight.lastShot = clock.elapsedTime;
+  const aiming = isAiming();
+  const moving = player.mounted ? Math.abs(steed.speed) / 13 : player.speed / 5;
+  const W = combat.W;
+  const spread = aiming ? W.spread + moving * 0.02 : W.hip + moving * 0.03;
+  // Raise the arm before the shot so the muzzle flash is in the right place.
+  rider.animate(0, 0, player.mounted, clock.elapsedTime, 0, 0, true, -cam.pitch * 0.8, combat.kick, combat.reloadT > 0);
+  combat.fire(allTargets(), muzzlePos(), spread);
+  // Gunfire carries: nearby camps wake up, townsfolk scatter.
+  const me = player.mounted ? steed.pos : player.pos;
+  for (const n of [...missions.npcs, ...quests.hostiles]) if (n.pos.distanceTo(me) < 120) n.alert();
+  town.alarm(me);
+  wildlife.gunshot(me);
+}
+
+function enemyShoot(npc, dist) {
+  const muzzle = npc.muzzleWorld(new THREE.Vector3());
+  audio.gunshot(dist);
+  combat.muzzleFlash(muzzle, 0.45);
+  const fast = player.mounted ? Math.abs(steed.speed) : player.speed;
+  let chance = THREE.MathUtils.clamp(0.36 - dist / 90, 0.05, 0.3);
+  if (fast > 6) chance *= 0.45;
+  else if (fast > 3) chance *= 0.7;
+  if (combat.steadyOn) chance *= 0.5;
+  const head = (player.mounted ? steed.pos : player.pos).clone().add(new THREE.Vector3(0, player.mounted ? 2.3 : 1.5, 0));
+  if (Math.random() < chance) {
+    combat.damage(8 + Math.random() * 6, npc.pos);
+    combat.tracer(muzzle, head);
+  } else {
+    const miss = head.clone().add(new THREE.Vector3((Math.random() - 0.5) * 3, (Math.random() - 0.3) * 2, (Math.random() - 0.5) * 3));
+    combat.tracer(muzzle, miss);
+    if (dist < 70 && Math.random() < 0.5) audio.whizz();
+  }
+}
+
+function die() {
+  fight.dead = true;
+  fight.deadT = 0;
+  $('dead').classList.add('show');
+  if (player.mounted) dismountRider();
+}
+
+function respawn() {
+  fight.dead = false;
+  law.stars = 0;
+  for (const l of law.lawmen) l.leaving = true;
+  $('dead').classList.remove('show');
+  combat.reset();
+  $('hurt').style.opacity = '0';
+  missions.fail('You came to in Dustwater. The trail went cold.');
+  player.pos.copy(town.spawn);
+  player.vx = 0;
+  player.vz = 0;
+  player.speed = 0;
+  player.yawRate = 0;
+  steed.pos.set(town.spawn.x + 2.7, 0, town.spawn.z + 4);
+  steed.speed = 0;
+  steed.yawRate = 0;
+  cam.vel.set(0, 0, 0);
+  cam.yaw = 0;
+}
+
+function surfaceAt(x, z) {
+  const onBridge = bridgeHeight(x, z) > heightAt(x, z) + 0.05;
+  if (!onBridge && riverDist(x, z) < RIVER_HALF + 0.5) return 'water';
+  if (slopeAt(x, z) > 0.34 || mesaMask(x, z) > 0.45) return 'rock';
+  if (roadDist(x, z) < 5 || townDist(x, z) < 2) return 'dirt';
+  if (forestMask(x, z) > 0.2 || riverDist(x, z) < 34) return 'grass';
+  return 'dirt';
+}
+
+function rayBox2D(ox, oz, dx, dz, minX, maxX, minZ, maxZ) {
+  let tmin = 0;
+  let tmax = 1;
+  if (Math.abs(dx) < 1e-6) {
+    if (ox < minX || ox > maxX) return null;
+  } else {
+    const inv = 1 / dx;
+    let t1 = (minX - ox) * inv;
+    let t2 = (maxX - ox) * inv;
+    if (t1 > t2) [t1, t2] = [t2, t1];
+    tmin = Math.max(tmin, t1);
+    tmax = Math.min(tmax, t2);
+    if (tmin > tmax) return null;
+  }
+  if (Math.abs(dz) < 1e-6) {
+    if (oz < minZ || oz > maxZ) return null;
+  } else {
+    const inv = 1 / dz;
+    let t1 = (minZ - oz) * inv;
+    let t2 = (maxZ - oz) * inv;
+    if (t1 > t2) [t1, t2] = [t2, t1];
+    tmin = Math.max(tmin, t1);
+    tmax = Math.min(tmax, t2);
+    if (tmin > tmax) return null;
+  }
+  return tmin;
+}
+
+// ---------------------------------------------------------------- update
+function updatePlayerOnFoot(dt, aiming) {
+  _f.set(-Math.sin(cam.yaw), 0, -Math.cos(cam.yaw));
+  _r.set(-_f.z, 0, _f.x);
+  const frozen = shop.open || posterOpen() || ui.open || !!quests.dialogue;
+  const fwd = frozen ? 0 : (keys.has('KeyW') ? 1 : 0) - (keys.has('KeyS') ? 1 : 0);
+  const side = frozen ? 0 : (keys.has('KeyD') ? 1 : 0) - (keys.has('KeyA') ? 1 : 0);
+  _v.set(0, 0, 0).addScaledVector(_f, fwd).addScaledVector(_r, side);
+  const moving = _v.lengthSq() > 0 && !fight.dead;
+  const run = (keys.has('ShiftLeft') || keys.has('ShiftRight')) && !aiming;
+  const targetSpeed = moving ? (run ? 5.2 : aiming ? 1.5 : 1.75) : 0;
+
+  let tvx = 0;
+  let tvz = 0;
+  if (moving) {
+    _v.normalize();
+    tvx = _v.x * targetSpeed;
+    tvz = _v.z * targetSpeed;
+  }
+  const curSp = Math.hypot(player.vx, player.vz);
+  const reversing = moving && curSp > 0.3 && (player.vx * tvx + player.vz * tvz) < 0;
+  const rate = !moving ? 10.5 : reversing ? 14.0 : run ? 7.0 : 9.5;
+  player.vx = THREE.MathUtils.damp(player.vx, tvx, rate, dt);
+  player.vz = THREE.MathUtils.damp(player.vz, tvz, rate, dt);
+  player.speed = Math.hypot(player.vx, player.vz);
+  if (player.speed < 0.01 && !moving) {
+    player.vx = 0;
+    player.vz = 0;
+    player.speed = 0;
+  }
+
+  // Aiming: face where the camera looks and strafe; otherwise turn with inertia towards velocity.
+  const moveYaw = player.speed > 0.15 ? Math.atan2(player.vx, player.vz) : player.yaw;
+  const faceYaw = aiming ? cam.yaw + Math.PI : moveYaw;
+  const yawDiff = wrapAngle(faceYaw - player.yaw);
+  const maxTurn = aiming ? 14 : THREE.MathUtils.lerp(11, 6.5, THREE.MathUtils.clamp(player.speed / 5.2, 0, 1));
+  const wantYawRate = THREE.MathUtils.clamp(yawDiff * (aiming ? 12 : 8), -maxTurn, maxTurn);
+  player.yawRate = THREE.MathUtils.damp(player.yawRate, wantYawRate, aiming ? 18 : 11, dt);
+  player.yaw = wrapAngle(player.yaw + player.yawRate * dt);
+
+  const ox = player.pos.x;
+  const oz = player.pos.z;
+  const moved = tryMove(player.pos, player.vx * dt, player.vz * dt, 1.1, 0.35);
+  if (!moved) {
+    player.vx *= 0.4;
+    player.vz *= 0.4;
+  } else if (dt > 1e-4) {
+    // Keep velocity aligned with wall-sliding result.
+    player.vx = (player.pos.x - ox) / dt;
+    player.vz = (player.pos.z - oz) / dt;
+  }
+  player.pos.y = groundAt(player.pos.x, player.pos.z);
+
+  rider.root.position.copy(player.pos);
+  rider.root.rotation.set(0, player.yaw, 0);
+}
+
+function updateHorse(dt) {
+  let target = 0;
+  let turn = 0;
+  let braking = false;
+  if (player.mounted && !fight.dead) {
+    // W rides at the cruise gait; holding Shift spurs into a gallop until the horse is winded.
+    const shift = keys.has('ShiftLeft') || keys.has('ShiftRight');
+    const w = keys.has('KeyW') || shift;
+    steed.level = w ? (shift && !steed.winded ? 4 : steed.cruise) : 0;
+    if (steed.level === 4 && Math.abs(steed.speed) > GAIT_SPEEDS.canter * 0.85) {
+      steed.stamina -= dt * 0.08 * (steed.drainMul ?? 1);
+      if (steed.stamina <= 0) {
+        steed.stamina = 0;
+        steed.winded = true;
+      }
+    } else {
+      const recRate = steed.level === 0 ? 0.11 : steed.level === 1 ? 0.085 : steed.level === 2 ? 0.055 : 0.025;
+      steed.stamina = Math.min(1, steed.stamina + dt * recRate);
+      if (steed.winded && steed.stamina > 0.38) steed.winded = false;
+    }
+    target = w ? GAIT_SPEEDS[['stand', 'walk', 'trot', 'canter', 'gallop'][steed.level]] : 0;
+    if (!w && keys.has('KeyS')) {
+      target = -1.2; // back up
+      braking = steed.speed > 0.2;
+    }
+    turn = (keys.has('KeyA') ? 1 : 0) - (keys.has('KeyD') ? 1 : 0);
+  } else if (steed.called) {
+    const dx = player.pos.x - steed.pos.x;
+    const dz = player.pos.z - steed.pos.z;
+    const d = Math.hypot(dx, dz);
+    if (d < 2.6) steed.called = false;
+    else {
+      const want = Math.atan2(dx, dz);
+      turn = THREE.MathUtils.clamp(wrapAngle(want - steed.yaw) * 2, -1, 1);
+      target = d > 25 ? GAIT_SPEEDS.canter : d > 8 ? GAIT_SPEEDS.trot : GAIT_SPEEDS.walk;
+    }
+  }
+
+  // Sample terrain normal along forward and lateral axes for pitch, roll, and uphill grade.
+  _f.set(Math.sin(steed.yaw), 0, Math.cos(steed.yaw));
+  _r.set(Math.cos(steed.yaw), 0, -Math.sin(steed.yaw)); // local +X (left)
+  const hF = groundAt(steed.pos.x + _f.x * 0.9, steed.pos.z + _f.z * 0.9);
+  const hB = groundAt(steed.pos.x - _f.x * 0.9, steed.pos.z - _f.z * 0.9);
+  const hL = groundAt(steed.pos.x + _r.x * 0.6, steed.pos.z + _r.z * 0.6);
+  const hR = groundAt(steed.pos.x - _r.x * 0.6, steed.pos.z - _r.z * 0.6);
+  const slopePitch = Math.atan2(hF - hB, 1.8);
+  const terrainRoll = Math.atan2(hL - hR, 1.2);
+
+  // Reduce uphill speed slightly (and gently ease speed when wading in water).
+  if (target > 0 && slopePitch > 0.04) {
+    const uphillPenalty = 1 - THREE.MathUtils.clamp((slopePitch - 0.04) * 0.72, 0, 0.36);
+    target *= uphillPenalty;
+  }
+  const surf = surfaceAt(steed.pos.x, steed.pos.z);
+  if (target > 0 && surf === 'water') target *= 0.78;
+
+  // Weighty acceleration, gentle coasting, firmer braking.
+  const accelRate = target > steed.speed ? (steed.speed < 2 ? 2.4 : 2.0) : braking ? 4.8 : 2.6;
+  steed.speed = THREE.MathUtils.damp(steed.speed, target, accelRate, dt);
+  if (Math.abs(steed.speed) < 0.02 && target === 0) steed.speed = 0;
+
+  // Speed-scaled turn radius with inertia; high-speed turns bleed a little forward momentum.
+  const sp = Math.abs(steed.speed);
+  const maxTurn = THREE.MathUtils.lerp(1.5, 0.62, THREE.MathUtils.clamp(sp / 13, 0, 1));
+  steed.yawRate = THREE.MathUtils.damp(steed.yawRate, turn * maxTurn, turn !== 0 ? 3.8 : 5.4, dt);
+  steed.yaw = wrapAngle(steed.yaw + steed.yawRate * dt);
+  if (sp > 4) steed.speed *= Math.max(0.8, 1 - Math.abs(steed.yawRate) * 0.035 * dt);
+
+  const s = steed.speed * dt;
+  const moved = tryMove(steed.pos, Math.sin(steed.yaw) * s, Math.cos(steed.yaw) * s, 0.85, 0.9);
+  if (!moved) steed.speed *= 0.45;
+
+  steed.pos.y = (hF + hB) * 0.5;
+  const targetPitch = THREE.MathUtils.clamp(-slopePitch, -0.45, 0.45);
+  const bankFactor = THREE.MathUtils.smoothstep(sp, 2.2, 12.0) * 0.22;
+  const bankRoll = -steed.yawRate * bankFactor;
+  const targetRoll = THREE.MathUtils.clamp(terrainRoll * 0.65 + bankRoll, -0.35, 0.35);
+
+  steed.pitch = THREE.MathUtils.damp(steed.pitch, targetPitch, 7.5, dt);
+  steed.roll = THREE.MathUtils.damp(steed.roll, targetRoll, 7.0, dt);
+  horse.root.position.copy(steed.pos);
+  horse.root.rotation.set(steed.pitch, steed.yaw, steed.roll);
+
+  const res = horse.animate(dt, sp, clock.elapsedTime, steed.yawRate);
+
+  // Hoof dust: more and bigger the faster the horse goes (skipped in water).
+  if (sp > 2.5 && surf !== 'water') {
+    dustAcc += dt * (sp - 2) * (sp > 10 ? 14 : 7);
+    while (dustAcc > 1) {
+      dustAcc -= 1;
+      const along = (Math.random() - 0.5) * 1.6;
+      const side = (Math.random() - 0.5) * 0.5;
+      const x = steed.pos.x + _f.x * along - _f.z * side;
+      const z = steed.pos.z + _f.z * along + _f.x * side;
+      hoofDust.emit(x, heightAt(x, z), z, -_f.x * sp * 0.12, -_f.z * sp * 0.12, sp / 13);
+    }
+  }
+  for (const v of res.strikes) audio.hoof(Math.min(1, v), surf);
+  if (player.mounted && sp > 0.5 && Math.random() < dt * (0.25 + sp * 0.04)) audio.creak(0.12 + sp * 0.012);
+  return res;
+}
+
+function updateCamera(dt, horseRes, aiming) {
+  const mounted = player.mounted;
+  const rawFocus = mounted ? _v.copy(steed.pos).add(_m.set(0, 2.35, 0)) : _v.copy(player.pos).add(_m.set(0, 1.55, 0));
+  // Smooth the focus point so horse bounce and steps don't jitter the view.
+  if (cam.focus.lengthSq() === 0) cam.focus.copy(rawFocus);
+  cam.focus.x = THREE.MathUtils.damp(cam.focus.x, rawFocus.x, 16, dt);
+  cam.focus.z = THREE.MathUtils.damp(cam.focus.z, rawFocus.z, 16, dt);
+  cam.focus.y = THREE.MathUtils.damp(cam.focus.y, rawFocus.y, 8, dt);
+  const focus = cam.focus;
+  const speed = mounted ? Math.abs(steed.speed) : player.speed;
+
+  cam.aimK = THREE.MathUtils.damp(cam.aimK, aiming ? 1 : 0, 10, dt);
+
+  // Drift back behind the horse when riding and the mouse is idle.
+  if (mounted && speed > 1 && !aiming && performance.now() - cam.lastMouse > 1400) {
+    const behind = steed.yaw + Math.PI;
+    cam.yaw += wrapAngle(behind - cam.yaw) * Math.min(1, dt * 1.2);
+  }
+
+  const baseDist = (mounted ? cam.distMounted + speed * 0.12 : cam.dist + speed * 0.1) * cam.zoom;
+  const desiredDist = THREE.MathUtils.lerp(baseDist, mounted ? 3.6 : 2.1, cam.aimK);
+  const cp = Math.cos(cam.pitch);
+  const dirX = Math.sin(cam.yaw) * cp;
+  const dirY = Math.sin(cam.pitch);
+  const dirZ = Math.cos(cam.yaw) * cp;
+  const shoulder = THREE.MathUtils.lerp(mounted ? 0.7 : 0.55, mounted ? 0.9 : 0.75, cam.aimK);
+  const right = _r.set(Math.cos(cam.yaw), 0, -Math.sin(cam.yaw)).multiplyScalar(shoulder);
+
+  // Raycast against building colliders so the camera smoothly pulls in instead of clipping walls.
+  const endX = focus.x + right.x + dirX * desiredDist;
+  const endZ = focus.z + right.z + dirZ * desiredDist;
+  const rayDX = endX - focus.x;
+  const rayDZ = endZ - focus.z;
+  let hitT = 1;
+  const pad = 0.35;
+  for (const c of colliders) {
+    const t = rayBox2D(focus.x, focus.z, rayDX, rayDZ, c.minX - pad, c.maxX + pad, c.minZ - pad, c.maxZ + pad);
+    if (t !== null && t > 0.05 && t < hitT) hitT = t;
+  }
+  const targetDist = Math.max(0.9, desiredDist * hitT);
+  if (!Number.isFinite(cam.colDist)) cam.colDist = targetDist;
+  cam.colDist = THREE.MathUtils.damp(cam.colDist, targetDist, targetDist < cam.colDist ? 24 : 7, dt);
+
+  const want = _f.set(
+    focus.x + right.x + dirX * cam.colDist,
+    focus.y + dirY * cam.colDist,
+    focus.z + right.z + dirZ * cam.colDist
+  );
+  // Sample terrain height along the camera arm so ridges never clip the view.
+  for (const frac of [0.5, 0.8, 1.0]) {
+    const sx = THREE.MathUtils.lerp(focus.x, want.x, frac);
+    const sz = THREE.MathUtils.lerp(focus.z, want.z, frac);
+    const minY = groundAt(sx, sz) + 0.45;
+    if (frac === 1.0 && want.y < minY) want.y = minY;
+    else if (frac < 1.0) {
+      const rayY = THREE.MathUtils.lerp(focus.y, want.y, frac);
+      if (rayY < minY) want.y += (minY - rayY) / frac;
+    }
+  }
+
+  // Subtle critically-damped spring follow (sub-stepped for unconditional stability).
+  if (cam.pos.lengthSq() === 0) {
+    cam.pos.copy(want);
+    cam.vel.set(0, 0, 0);
+  } else {
+    const stiffness = aiming ? 260 : mounted ? 115 : 145;
+    const damping = aiming ? 32 : mounted ? 21 : 24;
+    const steps = dt > 0.02 ? 2 : 1;
+    const h = dt / steps;
+    for (let i = 0; i < steps; i++) {
+      const ax = (want.x - cam.pos.x) * stiffness - cam.vel.x * damping;
+      const ay = (want.y - cam.pos.y) * stiffness - cam.vel.y * damping;
+      const az = (want.z - cam.pos.z) * stiffness - cam.vel.z * damping;
+      cam.vel.x += ax * h;
+      cam.vel.y += ay * h;
+      cam.vel.z += az * h;
+      cam.pos.x += cam.vel.x * h;
+      cam.pos.y += cam.vel.y * h;
+      cam.pos.z += cam.vel.z * h;
+    }
+  }
+  const finalMinY = groundAt(cam.pos.x, cam.pos.z) + 0.42;
+  if (cam.pos.y < finalMinY) {
+    cam.pos.y = finalMinY;
+    if (cam.vel.y < 0) cam.vel.y = 0;
+  }
+  camera.position.copy(cam.pos);
+
+  // Subtle head/saddle bob + gallop cadence, attenuated while aiming.
+  const bobAttn = 1 - cam.aimK * 0.78;
+  if (mounted && speed > 0.4) {
+    const gallopK = THREE.MathUtils.clamp((speed - 6) / 7, 0, 1);
+    camera.position.y += (horseRes?.bounce || 0) * 0.24 * bobAttn + Math.sin(clock.elapsedTime * 15) * 0.018 * gallopK * bobAttn;
+    camera.position.x += Math.sin(clock.elapsedTime * 9.7) * 0.009 * gallopK * bobAttn;
+  } else if (!mounted && speed > 0.4) {
+    const walkK = THREE.MathUtils.clamp(speed / 5.2, 0, 1);
+    camera.position.y += Math.abs(Math.cos(player.stepPhase * Math.PI)) * 0.022 * walkK * bobAttn;
+    camera.position.x += Math.sin(player.stepPhase * Math.PI) * 0.008 * walkK * bobAttn;
+  }
+  if (combat.recoilPitch > 0.0001) {
+    const step = Math.min(combat.recoilPitch, combat.recoilPitch * Math.min(1, dt * 22));
+    cam.pitch = THREE.MathUtils.clamp(cam.pitch - step, -0.5, 1.25);
+    combat.recoilPitch -= step;
+  }
+  camera.lookAt(focus.x + right.x, focus.y + right.y, focus.z + right.z);
+  const shakeAmt = (combat.shake || 0) * 0.015;
+  if (shakeAmt > 0.0005) {
+    camera.rotateY((Math.random() - 0.5) * shakeAmt);
+    camera.rotateZ((Math.random() - 0.5) * shakeAmt);
+  }
+  if (aiming && !combat.steadyOn) {
+    const sw = combat.W.sway * (mounted ? 1.5 : 1);
+    camera.rotateY(Math.sin(clock.elapsedTime * 1.4) * sw);
+    camera.rotateX(Math.cos(clock.elapsedTime * 1.9) * sw * 0.7);
+  }
+  camera.rotateX(combat.kick * 0.03);
+  // Hide the rider if the camera gets pushed inside them.
+  rider.root.visible = camera.position.distanceTo(focus) > 1.0;
+
+  // Gentle speed-based FOV widening during trot/canter/gallop.
+  const gallopFov = THREE.MathUtils.smoothstep(speed, 4.0, 14.0) * 8.5;
+  const fov = THREE.MathUtils.lerp(55 + gallopFov, combat.W.fov, cam.aimK);
+  if (Math.abs(camera.fov - fov) > 0.05) {
+    camera.fov = THREE.MathUtils.damp(camera.fov, fov, 5.5, dt);
+    camera.updateProjectionMatrix();
+  }
+}
+
+function updateHud(aiming) {
+  const prompt = $('prompt');
+  const at = player.mounted ? steed.pos : player.pos;
+  const mp = quests.prompt(at) || missions.prompt(at) || (law.bounty > 0 && town.fronts.SHERIFF && Math.hypot(town.fronts.SHERIFF.x - at.x, town.fronts.SHERIFF.z - at.z) < 3.4 ? `<kbd>E</kbd>Pay off your $${law.bounty} bounty` : null);
+  let text = null;
+  if (fight.dead || duel.active || posterOpen() || shop.open || ui.open || quests.dialogue) text = null;
+  else if (mp) text = mp;
+  else if (!player.mounted && !shop.open && nearShop(player.pos)) text = `<kbd>E</kbd>Visit the ${SHOPS[nearShop(player.pos)].title}`;
+  else if (shop.open) text = null;
+  else if (!player.mounted && player.pos.distanceTo(steed.pos) < 3.2) text = '<kbd>E</kbd>Mount';
+  else if (player.mounted && Math.abs(steed.speed) < 0.3 && steed.level === 0) text = '<kbd>W</kbd>Ride &nbsp; <kbd>E</kbd>Dismount';
+  else if (!player.mounted && player.pos.distanceTo(steed.pos) > 30 && !steed.called) text = '<kbd>H</kbd>Whistle for your horse';
+  if (text) {
+    if (prompt.innerHTML !== text) prompt.innerHTML = text;
+    prompt.classList.add('show');
+  } else prompt.classList.remove('show');
+
+  const gait = $('gait');
+  gait.classList.toggle('show', player.mounted && !duel.active);
+  if (player.mounted) {
+    const names = ['Standing', 'Walk', 'Trot', 'Canter', 'Gallop'];
+    const sp = Math.abs(steed.speed);
+    let i = 0;
+    for (let g = 1; g < 5; g++) if (sp > [0, 0.3, 3, 6, 10][g]) i = g;
+    gait.querySelector('.name').textContent = steed.speed < -0.1 ? 'Backing' : steed.winded ? `${names[i]} · winded` : names[i];
+    gait.classList.toggle('winded', steed.winded);
+    gait.querySelector('#stamina div').style.width = `${steed.stamina * 100}%`;
+  }
+
+  // Weapon HUD.
+  $('crosshair').classList.toggle('show', aiming);
+  const recent = clock.elapsedTime - fight.lastShot < 4;
+  const reloading = combat.reloadT > 0;
+  $('ammo').classList.toggle('show', (aiming || recent || reloading || combat.ammo === 0) && !duel.active);
+  const rounds = `${combat.W.name.toUpperCase()}  ` + (reloading ? 'RELOADING' : combat.ammo === 0 ? 'EMPTY · R' : '●'.repeat(combat.ammo) + '○'.repeat(combat.maxAmmo - combat.ammo));
+  const re = $('ammo').querySelector('.rounds');
+  if (re.textContent !== rounds) re.textContent = rounds;
+  const rbar = $('reloadBar');
+  if (rbar) {
+    rbar.style.display = reloading ? 'block' : 'none';
+    if (reloading) rbar.firstElementChild.style.width = `${Math.max(0, Math.min(100, (1 - combat.reloadT / (combat.reloadMax || 1)) * 100))}%`;
+  }
+  $('steady').firstElementChild.style.width = `${combat.steady * 100}%`;
+  $('slowmo').classList.toggle('show', combat.steadyOn);
+
+  // Objective marker.
+  const mk = quests.marker() || missions.marker();
+  const el = $('marker');
+  if (mk && !duel.active && !fight.dead) {
+    const p = _m.copy(mk.pos);
+    p.y += 3;
+    const d = Math.round(p.distanceTo(camera.position));
+    p.project(camera);
+    let x = (p.x * 0.5 + 0.5) * window.innerWidth;
+    let y = (-p.y * 0.5 + 0.5) * window.innerHeight;
+    if (p.z > 1) {
+      // Behind the camera: pin to the bottom edge on the correct side.
+      x = p.x > 0 ? 40 : window.innerWidth - 40;
+      y = window.innerHeight - 70;
+    }
+    x = THREE.MathUtils.clamp(x, 40, window.innerWidth - 40);
+    y = THREE.MathUtils.clamp(y, 70, window.innerHeight - 40);
+    el.style.display = d > 4 ? 'block' : 'none';
+    el.style.left = `${x}px`;
+    el.style.top = `${y}px`;
+    const label = `${mk.label} · ${d} m`;
+    const lab = el.querySelector('.label');
+    if (lab.textContent !== label) lab.textContent = label;
+  } else el.style.display = 'none';
+}
+
+// ---------------------------------------------------------------- loop
+const clock = { elapsedTime: 0, timer: new THREE.Timer(), start() { this.timer.reset(); }, getDelta() { this.timer.update(); const d = this.timer.getDelta(); this.elapsedTime += d; return d; } };
+let fpsAcc = 0;
+let fpsFrames = 0;
+let resLow = 0;
+let resHigh = 0;
+let wasDuel = false;
+let idleTime = 0;
+
+function tick(fixedDt) {
+  const realDt = fixedDt ?? Math.min(clock.getDelta(), 0.05);
+  if (fixedDt) clock.elapsedTime += fixedDt;
+  const t = clock.elapsedTime;
+
+  const aiming = isAiming();
+  // Slow-mo from Steady Hand, hitstop on kills/headshots, or the duel.
+  let ts = combat.updateSteady(realDt, keys.has('KeyQ'), aiming);
+  if (combat.hitstopT > 0 && !duel.active) ts = Math.min(ts, 0.08);
+  if (duel.active) ts = duel.update(realDt, rider, t);
+  fight.timeScale = THREE.MathUtils.damp(fight.timeScale, ts, 16, realDt);
+  const dt = realDt * fight.timeScale;
+
+  if (wasDuel && !duel.active) {
+    const r = duel.result;
+    if (duelSource === 'quest') quests.duelResult(r);
+    else missions.duelResult(r);
+    if (r === 'early' || r === 'lost') combat.damage(60);
+    cam.vel.set(0, 0, 0);
+  }
+  wasDuel = duel.active;
+
+  if (!duel.active) {
+    if (!player.mounted) updatePlayerOnFoot(dt, aiming);
+    const showGun = aiming || t - fight.lastShot < 0.6;
+    if (player.mounted) {
+      // Turn in the saddle towards where you aim.
+      const rel = showGun ? THREE.MathUtils.clamp(wrapAngle(cam.yaw + Math.PI - steed.yaw), -1.7, 1.7) : 0;
+      rider.root.rotation.y = THREE.MathUtils.damp(rider.root.rotation.y, rel, 12, realDt);
+    }
+    const riderStep = rider.animate(dt, player.mounted ? 0 : player.speed, player.mounted, t, 0, 0, showGun, -cam.pitch * 0.8, combat.kick, combat.reloadT > 0);
+    if (riderStep?.stepped && !player.mounted) {
+      audio.step(0.25 + player.speed * 0.08, surfaceAt(player.pos.x, player.pos.z));
+    }
+    if (riderStep) player.stepPhase = riderStep.phase;
+  }
+  const horseRes = updateHorse(dt);
+  if (player.mounted && !duel.active) rider.animate(0, 0, true, t, horseRes.phase, horseRes.bounce * 0.4, aiming || t - fight.lastShot < 0.6, -cam.pitch * 0.8, combat.kick, combat.reloadT > 0);
+  autoAim(realDt, aiming && !combat.steadyOn);
+  if (!duel.active) updateCamera(realDt, horseRes, aiming);
+
+  // Missions, outlaws and the duel trigger.
+  const me = player.mounted ? steed.pos : player.pos;
+  const npcCtx = {
+    player: me,
+    playerHeadY: me.y + (player.mounted ? 2.3 : 1.5),
+    shoot: enemyShoot,
+    sunColor: env.sun.color,
+    mountedFast: player.mounted && Math.abs(steed.speed) > 6,
+    camPos: camera.position,
+  };
+  let req = missions.update(dt, t, npcCtx);
+  if (req) duelSource = 'bounty';
+  const qreq = quests.update(dt, t, npcCtx);
+  if (qreq && !req) {
+    req = qreq;
+    duelSource = 'quest';
+  }
+  law.update(dt, t, npcCtx);
+  if (quests.money) {
+    missions.money += quests.money;
+    quests.money = 0;
+    missions.updateMoney();
+    saveGame();
+  }
+  if (req && req.duel && !fight.dead) {
+    if (player.mounted) dismountRider();
+    fight.aimHeld = fight.aimToggle = false;
+    duel.start(req.duel, player.pos);
+    player.pos.copy(duel.p);
+  }
+  combat.update(realDt, dt, { npcs: allTargets(), muzzle: muzzlePos() });
+  if (combat.health <= 0 && !fight.dead) die();
+  if (fight.dead) {
+    fight.deadT += realDt;
+    if (fight.deadT > 3) respawn();
+  }
+
+  const curSpeed = player.mounted ? Math.abs(steed.speed) : player.speed;
+  if (curSpeed > 0.25 || aiming || keys.size > 0 || ui.open || shop.open || posterOpen() || quests.dialogue || duel.active) {
+    idleTime = 0;
+  } else {
+    idleTime += realDt;
+  }
+  document.body.classList.toggle('hud-idle', started && idleTime > 6 && !paused);
+  town.update(dt, t, camera.position, env.dusk, weather.cur.storm);
+  wildlife.update(dt, t, me, camera.position, curSpeed);
+  river2.update(t, weather.cur.rain);
+  const wx = weather.update(dt, t, camera.position);
+  renderer.toneMappingExposure = 0.5 * wx.exposure;
+  windU.uWind.value = 0.5 + wx.wind;
+  env.update(me, dt);
+  hoofDust.update(dt, env.sun.color, 0.5 + wx.wind);
+  veg.update(t, me, steed.pos, camera.position, env.sunDir, env.sun.color);
+  audio.update(t, curSpeed, {
+    riverDist: riverDist(me.x, me.z),
+    townDist: townDist(me.x, me.z),
+    dusk: env.dusk,
+    rain: weather.cur.rain,
+  });
+  if (grade) grade.uniforms.uTime.value = t;
+  updateHud(aiming);
+  ui.update();
+  const wl = $('weather');
+  if (wl.textContent !== weather.label) wl.textContent = weather.label;
+
+  if (!composer || window.__ls?.direct) renderer.render(scene, camera); // direct: no post passes, CSS vignette instead
+  else composer.render();
+
+  fpsAcc += realDt;
+  fpsFrames++;
+  if (fpsAcc > 0.5) {
+    const fps = fpsFrames / fpsAcc;
+    if (showFps) $('fps').textContent = `${Math.round(fps)} fps · ${quality} · ${pixelRatio.toFixed(2)}x · ${renderer.info.render.triangles.toLocaleString()} tris`;
+    // Dynamic resolution with hysteresis: only change after two bad (or good) windows in a row.
+    resLow = fps < 42 ? resLow + 1 : 0;
+    resHigh = fps > 57 ? resHigh + 1 : 0;
+    let next = pixelRatio;
+    if (resLow >= 2) next = Math.max(0.75, pixelRatio - 0.05);
+    else if (resHigh >= 4) next = Math.min(MAX_RATIO, pixelRatio + 0.05);
+    if (Math.abs(next - pixelRatio) > 0.001 && started) {
+      pixelRatio = next;
+      resLow = resHigh = 0;
+      renderer.setPixelRatio(pixelRatio);
+      if (composer) composer.setPixelRatio(pixelRatio);
+      resize();
+    }
+    fpsAcc = 0;
+    fpsFrames = 0;
+  }
+}
+
+let saveT = 0;
+const perf = { cpu: 0 };
+function frame() {
+  const c0 = performance.now();
+  if (paused) {
+    clock.timer.update();
+    clock.timer.getDelta();
+    if (!composer || window.__ls?.direct) renderer.render(scene, camera);
+    else composer.render();
+  } else {
+    tick();
+    saveT += 1 / 60;
+    if (saveT > 5) {
+      saveT = 0;
+      saveGame();
+    }
+  }
+  perf.cpu = performance.now() - c0;
+  requestAnimationFrame(frame);
+}
+
+function resize() {
+  const w = window.innerWidth;
+  const h = window.innerHeight;
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+  renderer.setSize(w, h);
+  if (composer) composer.setSize(w, h);
+  if (grade) grade.uniforms.uRes.value.set(w, h);
+}
+window.addEventListener('resize', resize);
+window.addEventListener('beforeunload', () => saveGame());
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) saveGame();
+});
+function showAutoAim() {
+  const el = document.querySelector('#aaToggle b');
+  if (el) el.textContent = state.autoAim ? 'ON' : 'OFF';
+}
+document.getElementById('aaToggle')?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  state.autoAim = !state.autoAim;
+  showAutoAim();
+  saveGame();
+});
+document.getElementById('newgame')?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  const hasSave = !!localStorage.getItem(SAVE_KEY);
+  if (!hasSave || confirm('Erase your saved progress (money, upgrades, horse, bounty) and start over?')) {
+    localStorage.removeItem(SAVE_KEY);
+    localStorage.removeItem('ls-progress');
+    if (hasSave) location.reload();
+    else startGame();
+  }
+});
+$('ending')?.addEventListener('click', () => $('ending').classList.remove('show'));
+$('pauseBtn')?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  if (started && !fight.dead && !duel?.active) setPaused(!paused);
+});
+$('pause')?.addEventListener('click', (e) => {
+  if (e.target === $('pause')) {
+    setPaused(false);
+    if (started) lockPointer();
+    return;
+  }
+  const qBtn = e.target.closest('[data-quality]');
+  if (qBtn) {
+    setQuality(qBtn.dataset.quality);
+    return;
+  }
+  const act = e.target.closest('[data-act]')?.dataset.act;
+  if (act === 'resume') {
+    setPaused(false);
+    if (started) lockPointer();
+  } else if (act === 'autoaim') {
+    state.autoAim = !state.autoAim;
+    showAutoAim();
+    saveGame();
+    renderPauseUI();
+  } else if (act === 'fps') {
+    showFps = !showFps;
+    $('fps').style.display = showFps ? 'block' : 'none';
+    renderPauseUI();
+  } else if (act === 'save') {
+    saveGame();
+    const saveBtn = $('pauseSaveBtn');
+    if (saveBtn) saveBtn.textContent = 'Saved ✓';
+    missions?.toast('Progress saved.');
+  }
+});
+$('pauseVol')?.addEventListener('input', (e) => {
+  const v = Number(e.target.value) / 100;
+  audio.setVolume(v);
+  const volLabel = $('pauseVolLabel');
+  if (volLabel) volLabel.textContent = `${Math.round(audio.volume * 100)}%`;
+  saveSettings();
+});
+
+// Let the loading text paint before the heavy world build.
+setTimeout(async () => {
+  await buildWorld();
+  player.pos.y = heightAt(player.pos.x, player.pos.z);
+  steed.pos.y = heightAt(steed.pos.x, steed.pos.z);
+  applyUpgrades();
+  restored = loadGame();
+  if (restored) {
+    const pb = $('playBtn');
+    if (pb) pb.textContent = 'Continue';
+  }
+  showAutoAim();
+  renderPauseUI();
+  cam.pos.set(player.pos.x, player.pos.y + 3, player.pos.z + 6);
+  resize();
+  $('loading').remove();
+  // Expose for debugging in the console.
+  window.__ls = {
+    THREE, audio, player, steed, cam, env, renderer, keys, scene, camera, missions, combat, duel, fight, town, weather, river,
+    get terrain() { return terrain; },
+    get composer() { return composer; },
+    get gtao() { return gtao; },
+    get bloom() { return bloom; },
+    get grade() { return grade; },
+    get quality() { return quality; },
+    get paused() { return paused; },
+    setQuality, setPaused, setLook, setCoat,
+    shoot, mountRider, dismountRider, saveGame, loadGame, state, shop, applyUpgrades, law, quests, ui, selectWeapon, wildlife, groundAt,
+    perf,
+    sun: () => env.sun,
+    setRatio: (r) => { pixelRatio = r; renderer.setPixelRatio(r); if (composer) composer.setPixelRatio(r); resize(); },
+    tick: (n = 1, dt = 1 / 60) => { for (let i = 0; i < n; i++) tick(dt); },
+    shot: (name, n = 20) => { for (let i = 0; i < n; i++) tick(1 / 60); return fetch(`/__shot?name=${name}`, { method: 'POST', body: renderer.domElement.toDataURL('image/png') }).then((r) => r.text()); },
+  };
+  clock.start();
+  frame();
+  if (new URLSearchParams(location.search).get('bench') === '1') import('./bench.js').then((m) => m.runBench(window.__ls));
+}, 60);

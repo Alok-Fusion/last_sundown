@@ -1,0 +1,293 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Last Sundown</title>
+    <link rel="icon" href="data:," />
+    <style>
+      html, body { margin: 0; height: 100%; overflow: hidden; background: #1a120c; }
+      canvas { display: block; }
+      .hud { position: fixed; inset: 0; pointer-events: none; font-family: Georgia, 'Times New Roman', serif; color: #f1e4cc; }
+      #overlay {
+        position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+        background: radial-gradient(ellipse at center, rgba(20,12,8,0.35), rgba(10,6,4,0.85));
+        pointer-events: auto; cursor: pointer; transition: opacity 0.6s;
+        font-family: Georgia, 'Times New Roman', serif; color: #f1e4cc; text-align: center;
+      }
+      #overlay.hidden { opacity: 0; pointer-events: none; }
+      #overlay h1 { font-size: clamp(42px, 8vw, 96px); letter-spacing: 0.18em; margin: 0; font-weight: normal; text-shadow: 0 4px 30px rgba(0,0,0,0.6); }
+      #overlay .sub { letter-spacing: 0.4em; font-size: 13px; opacity: 0.75; margin-top: 10px; text-transform: uppercase; }
+      #overlay .go { margin-top: 34px; font-size: 18px; letter-spacing: 0.2em; opacity: 0.9; animation: pulse 2.2s infinite; }
+      #overlay .titleBtns { display: flex; gap: 12px; margin-top: 28px; flex-wrap: wrap; justify-content: center; }
+      #overlay .titleBtn { font-family: inherit; font-size: 15px; letter-spacing: 0.16em; text-transform: uppercase; color: #f1e4cc; background: rgba(246,215,154,0.08); border: 1px solid rgba(246,215,154,0.45); padding: 11px 24px; cursor: pointer; transition: background 0.15s, border-color 0.15s; }
+      #overlay .titleBtn.primary { background: rgba(246,215,154,0.22); border-color: #f6d79a; color: #f6d79a; }
+      #overlay .titleBtn:hover { background: rgba(246,215,154,0.3); }
+      .hud-fade { transition: opacity 0.25s; }
+      body.hud-idle .hud-fade { opacity: 0.25; transition: opacity 0.8s; }
+      #dmgDir { position: fixed; left: 50%; top: 50%; width: 220px; height: 220px; transform: translate(-50%, -50%); pointer-events: none; opacity: 0; border-radius: 50%; border: 4px solid transparent; border-top-color: rgba(210,35,20,0.9); filter: drop-shadow(0 0 8px rgba(210,35,20,0.7)); }
+      #reloadBar { width: 160px; height: 3px; background: rgba(0,0,0,0.4); margin: 5px 0 0 auto; display: none; }
+      #reloadBar div { height: 100%; width: 0%; background: #f6d79a; }
+      #pause .controls { margin-top: 14px; padding-top: 12px; border-top: 1px solid rgba(246,215,154,0.18); font-size: 11.5px; line-height: 1.75; opacity: 0.8; }
+      #overlay .keys { margin-top: 36px; font-size: 13px; line-height: 1.9; opacity: 0.7; letter-spacing: 0.06em; }
+      #overlay kbd { font-family: inherit; border: 1px solid rgba(241,228,204,0.4); border-radius: 3px; padding: 0 6px; margin: 0 2px; }
+      @keyframes pulse { 50% { opacity: 0.45; } }
+      #prompt {
+        position: fixed; left: 50%; bottom: 18%; transform: translateX(-50%); font-size: 18px; letter-spacing: 0.08em;
+        text-shadow: 0 2px 8px rgba(0,0,0,0.8); opacity: 0; transition: opacity 0.25s;
+      }
+      #prompt.show { opacity: 1; }
+      #prompt kbd { font-family: inherit; border: 1px solid rgba(241,228,204,0.6); border-radius: 3px; padding: 0 7px; margin-right: 6px; }
+      #gait { position: fixed; right: 36px; bottom: 34px; text-align: right; text-shadow: 0 2px 6px rgba(0,0,0,0.8); opacity: 0; transition: opacity 0.4s; }
+      #gait.show { opacity: 1; }
+      #gait .name { font-size: 20px; letter-spacing: 0.25em; text-transform: uppercase; }
+      #stamina { width: 160px; height: 4px; background: rgba(0,0,0,0.4); margin-top: 8px; margin-left: auto; }
+      #stamina div { height: 100%; width: 100%; background: #e8c890; transition: width 0.15s, background 0.3s; }
+      #gait.winded #stamina div { background: #c0503a; }
+      #fps { position: fixed; left: 12px; top: 10px; font: 12px monospace; opacity: 0.6; display: none; }
+      #help { position: fixed; left: 28px; bottom: 26px; font-size: 12px; opacity: 0.55; line-height: 1.8; letter-spacing: 0.05em; text-shadow: 0 1px 4px rgba(0,0,0,0.9); }
+      #vignette { position: fixed; inset: 0; pointer-events: none; background: radial-gradient(ellipse at center, rgba(0,0,0,0) 55%, rgba(10,5,2,0.38) 100%); }
+      #objective { position: fixed; left: 28px; top: 24px; max-width: 360px; font-size: 16px; line-height: 1.5; text-shadow: 0 2px 6px rgba(0,0,0,0.9); letter-spacing: 0.03em; }
+      #objective b { color: #f6d79a; font-weight: normal; }
+      #objective .dim { font-size: 13px; opacity: 0.75; }
+      #objective kbd, #toast kbd { font-family: inherit; border: 1px solid rgba(241,228,204,0.6); border-radius: 3px; padding: 0 5px; }
+      #money { position: fixed; right: 30px; top: 22px; font-size: 26px; text-align: right; text-shadow: 0 2px 6px rgba(0,0,0,0.9); color: #f6d79a; }
+      #money span { display: block; font-size: 12px; letter-spacing: 0.2em; color: #f1e4cc; opacity: 0.7; text-transform: uppercase; }
+      #weather { position: fixed; right: 30px; top: 80px; font-size: 13px; letter-spacing: 0.12em; opacity: 0.8; text-shadow: 0 2px 6px rgba(0,0,0,0.9); }
+      #toast { position: fixed; left: 50%; top: 22%; transform: translateX(-50%); font-size: 20px; text-shadow: 0 2px 10px rgba(0,0,0,0.9); opacity: 0; transition: opacity 0.4s; text-align: center; }
+      #toast.show { opacity: 1; }
+      #marker { position: fixed; left: 0; top: 0; transform: translate(-50%, -100%); text-align: center; font-size: 12px; letter-spacing: 0.12em; text-shadow: 0 1px 4px rgba(0,0,0,0.9); display: none; white-space: nowrap; }
+      #marker .pin { width: 12px; height: 12px; margin: 4px auto 0; border: 2px solid #f6d79a; transform: rotate(45deg); background: rgba(246,215,154,0.25); }
+      #crosshair { position: fixed; left: 50%; top: 50%; width: 6px; height: 6px; margin: -3px 0 0 -3px; border-radius: 50%; background: #fff; box-shadow: 0 0 3px #000; opacity: 0; transition: opacity 0.15s; }
+      #crosshair.show { opacity: 0.85; }
+      #hitmarker { position: fixed; left: 50%; top: 50%; width: 22px; height: 22px; margin: -11px 0 0 -11px; opacity: 0; pointer-events: none;
+        background: linear-gradient(45deg, transparent 45%, #fff 45%, #fff 55%, transparent 55%), linear-gradient(-45deg, transparent 45%, #fff 45%, #fff 55%, transparent 55%); }
+      #hitmarker.show { animation: hm 0.25s ease-out; }
+      #hitmarker.big { filter: drop-shadow(0 0 2px #f33) hue-rotate(-40deg) saturate(8); }
+      @keyframes hm { 0% { opacity: 1; transform: scale(1.3); } 100% { opacity: 0; transform: scale(1); } }
+      #ammo { position: fixed; right: 36px; bottom: 96px; font-size: 18px; letter-spacing: 0.3em; text-shadow: 0 2px 6px rgba(0,0,0,0.9); opacity: 0; transition: opacity 0.3s; text-align: right; }
+      #ammo.show { opacity: 1; }
+      #steady { width: 160px; height: 4px; background: rgba(0,0,0,0.4); margin: 8px 0 0 auto; }
+      #steady div { height: 100%; background: #d8a040; }
+      #hurt { position: fixed; inset: 0; pointer-events: none; opacity: 0; background: radial-gradient(ellipse at center, rgba(120,0,0,0) 45%, rgba(140,10,0,0.75) 100%); }
+      #slowmo { position: fixed; inset: 0; pointer-events: none; opacity: 0; transition: opacity 0.25s; background: radial-gradient(ellipse at center, rgba(40,20,0,0) 40%, rgba(60,30,0,0.55) 100%); }
+      #slowmo.show { opacity: 1; }
+      #marks .mark { position: fixed; width: 18px; height: 18px; margin: -9px 0 0 -9px; pointer-events: none;
+        background: linear-gradient(45deg, transparent 42%, #e23 42%, #e23 58%, transparent 58%), linear-gradient(-45deg, transparent 42%, #e23 42%, #e23 58%, transparent 58%); }
+      #poster { position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%) rotate(-1.2deg); width: 360px; padding: 26px 30px; background: #d9c7a0; color: #2a1e12;
+        box-shadow: 0 20px 60px rgba(0,0,0,0.7); text-align: center; display: none; font-family: Georgia, serif; }
+      #poster.show { display: block; }
+      #poster h2 { margin: 0; font-size: 48px; letter-spacing: 0.12em; }
+      #poster .doa { letter-spacing: 0.3em; font-size: 12px; margin-bottom: 14px; }
+      #poster .name { font-size: 22px; font-weight: bold; margin: 10px 0 6px; }
+      #poster .crime, #poster .where { font-size: 14px; line-height: 1.5; margin: 6px 0; }
+      #poster .rewards { display: flex; justify-content: space-around; margin: 16px 0 10px; }
+      #poster .rewards div { font-size: 12px; letter-spacing: 0.15em; }
+      #poster .rewards b { display: block; font-size: 28px; letter-spacing: 0; }
+      #poster .keys { font-size: 13px; margin-top: 12px; }
+      #poster kbd { font-family: inherit; border: 1px solid #2a1e12; border-radius: 3px; padding: 0 6px; }
+      #letterbox::before, #letterbox::after { content: ''; position: fixed; left: 0; right: 0; height: 0; background: #000; transition: height 0.6s; z-index: 2; }
+      #letterbox::before { top: 0; }
+      #letterbox::after { bottom: 0; }
+      #letterbox.show::before, #letterbox.show::after { height: 11vh; }
+      #duelText { position: fixed; left: 50%; bottom: 14vh; transform: translateX(-50%); text-align: center; opacity: 0; transition: opacity 0.3s; z-index: 3; text-shadow: 0 2px 10px #000; }
+      #duelText.show { opacity: 1; }
+      #duelText .big { font-size: 46px; letter-spacing: 0.25em; }
+      #duelText .small { font-size: 15px; opacity: 0.8; margin-top: 4px; }
+      #duelZones, #duelCross { display: none; }
+      #duelZones.show, #duelCross.show { display: block; }
+      .zone, #duelCross { position: fixed; transform: translate(-50%, -50%); border-radius: 50%; pointer-events: none; }
+      #zoneChest { border: 2px solid rgba(220,60,40,0.85); }
+      #zoneHand { border: 2px solid rgba(246,215,154,0.95); box-shadow: 0 0 10px rgba(246,215,154,0.6); }
+      #duelCross { width: 14px; height: 14px; border: 2px solid #fff; box-shadow: 0 0 4px #000; }
+      #dead { position: fixed; inset: 0; background: #000; color: #b33; display: flex; align-items: center; justify-content: center; font-size: 54px; letter-spacing: 0.3em; opacity: 0; pointer-events: none; transition: opacity 1s; z-index: 4; }
+      #dead.show { opacity: 1; }
+      #shop { position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%); width: 460px; padding: 24px 28px; background: rgba(28,20,14,0.94);
+        border: 1px solid rgba(246,215,154,0.35); box-shadow: 0 20px 60px rgba(0,0,0,0.7); display: none; font-family: Georgia, serif; color: #f1e4cc; pointer-events: auto; }
+      #shop.show { display: block; }
+      #shop h2 { margin: 0; font-weight: normal; letter-spacing: 0.2em; text-transform: uppercase; color: #f6d79a; }
+      #shop .line { font-style: italic; opacity: 0.7; margin: 4px 0 16px; font-size: 14px; }
+      #shop .item { display: flex; align-items: center; gap: 12px; padding: 9px 10px; border-top: 1px solid rgba(246,215,154,0.12); cursor: pointer; }
+      #shop .item:hover { background: rgba(246,215,154,0.08); }
+      #shop .item .txt { flex: 1; }
+      #shop .item b { display: block; font-weight: normal; font-size: 16px; }
+      #shop .item span { font-size: 12px; opacity: 0.7; }
+      #shop .item .price { color: #f6d79a; font-size: 15px; white-space: nowrap; }
+      #shop .item.own .price { color: #9ac48a; }
+      #shop .item.poor { opacity: 0.5; }
+      #shop kbd { font-family: inherit; border: 1px solid rgba(241,228,204,0.5); border-radius: 3px; padding: 0 6px; font-size: 12px; }
+      #shop .foot { margin-top: 14px; font-size: 13px; opacity: 0.85; }
+      #aaToggle { margin-top: 22px; font-size: 14px; letter-spacing: 0.08em; cursor: pointer; padding: 6px 14px; border: 1px solid rgba(246,215,154,0.4); border-radius: 3px; }
+      #aaToggle:hover { background: rgba(246,215,154,0.12); }
+      #aaToggle b { color: #f6d79a; }
+      #aaToggle span { font-size: 11px; opacity: 0.6; }
+      #newgame { margin-top: 26px; font-size: 12px; opacity: 0.55; text-decoration: underline; cursor: pointer; letter-spacing: 0.1em; }
+      #newgame:hover { opacity: 0.9; }
+      #objective .dim { font-size: 12px; letter-spacing: 0.12em; text-transform: uppercase; opacity: 0.65; }
+      #bountyObj { position: fixed; left: 28px; top: 92px; max-width: 360px; font-size: 14px; line-height: 1.5; opacity: 0.85; text-shadow: 0 2px 6px rgba(0,0,0,0.9); }
+      #bountyObj:empty { display: none; }
+      #wanted { position: fixed; left: 50%; top: 18px; transform: translateX(-50%); text-align: center; display: none; text-shadow: 0 2px 8px #000; font-size: 14px; }
+      #wanted .stars { font-size: 26px; color: #e0503a; letter-spacing: 0.2em; }
+      #wanted .dim { font-size: 12px; opacity: 0.75; }
+      #wanted kbd, #dialogue kbd, #info kbd { font-family: inherit; border: 1px solid rgba(241,228,204,0.5); border-radius: 3px; padding: 0 5px; font-size: 12px; }
+      #dialogue, #info, #mapWrap, #ending, #poster .keys { color: #f1e4cc; }
+      #poster .keys { color: #2a1e12; }
+      #dialogue .say { text-shadow: 0 1px 3px rgba(0,0,0,0.8); }
+      #dialogue { position: fixed; left: 50%; bottom: 9vh; transform: translateX(-50%); width: min(720px, 86vw); padding: 18px 24px; background: rgba(14,9,6,0.92);
+        border-top: 2px solid rgba(246,215,154,0.6); display: none; font-family: Georgia, serif; z-index: 3; }
+      #dialogue.show { display: block; }
+      #dialogue .who { color: #f6d79a; letter-spacing: 0.14em; text-transform: uppercase; font-size: 13px; margin-bottom: 6px; }
+      #dialogue .say { font-size: 19px; line-height: 1.5; }
+      #dialogue .next { text-align: right; font-size: 12px; opacity: 0.7; margin-top: 8px; }
+      #infoBtn, #pauseBtn { position: fixed; right: 30px; top: 104px; width: 30px; height: 30px; border-radius: 50%; border: 1.5px solid rgba(246,215,154,0.8); color: #f6d79a;
+        display: flex; align-items: center; justify-content: center; font: italic bold 17px Georgia, serif; cursor: pointer; pointer-events: auto; background: rgba(20,12,6,0.45); }
+      #pauseBtn { right: 68px; font: 16px Georgia, serif; }
+      #infoBtn:hover, #pauseBtn:hover { background: rgba(246,215,154,0.2); }
+      #info { position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%); width: min(900px, 92vw); max-height: 86vh; overflow: auto; padding: 22px 30px;
+        background: rgba(24,16,10,0.95); border: 1px solid rgba(246,215,154,0.35); display: none; pointer-events: auto; font-family: Georgia, serif; z-index: 4; }
+      #info.show { display: block; }
+      #info .head { display: flex; justify-content: space-between; align-items: center; }
+      #info .head span { cursor: pointer; font-size: 20px; opacity: 0.7; }
+      #info h2 { margin: 0; color: #f6d79a; font-weight: normal; letter-spacing: 0.25em; text-transform: uppercase; }
+      #info h3 { color: #f6d79a; font-weight: normal; font-size: 14px; letter-spacing: 0.15em; text-transform: uppercase; margin: 16px 0 6px; }
+      #info .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 28px; }
+      #info ul { list-style: none; padding: 0; margin: 0; }
+      #info li { padding: 4px 0; border-bottom: 1px solid rgba(246,215,154,0.1); font-size: 14px; }
+      #info li span { float: right; opacity: 0.6; font-size: 12px; }
+      #info li.done { opacity: 0.55; }
+      #info li.active { color: #f6d79a; }
+      #info li.locked { opacity: 0.4; }
+      #info p { font-size: 14px; line-height: 1.6; margin: 0; }
+      #info .toggle { cursor: pointer; border-bottom: 1px dotted #f6d79a; }
+      #info .keys { font-size: 13px; line-height: 2; }
+      #mapWrap { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; background: rgba(10,6,3,0.72); z-index: 4; flex-direction: column; }
+      #mapWrap.show { display: flex; }
+      #map { border: 6px solid #3a2414; box-shadow: 0 20px 60px rgba(0,0,0,0.7); }
+      #mapWrap .hint { margin-top: 10px; font-size: 13px; opacity: 0.75; }
+      #ending { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; background: rgba(0,0,0,0.65);
+        opacity: 0; pointer-events: none; transition: opacity 1.5s; z-index: 5; font-family: Georgia, serif; text-align: center; }
+      #ending.show { opacity: 1; }
+      #ending .big { font-size: 56px; letter-spacing: 0.25em; }
+      #ending .small { font-size: 18px; opacity: 0.8; margin-top: 14px; max-width: 640px; line-height: 1.6; }
+      #loading { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; color: #e8d6b8; font: 16px Georgia, serif; letter-spacing: 0.3em; background: #1a120c; z-index: 5; }
+      #pause { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; background: rgba(10,6,3,0.62); z-index: 4; pointer-events: auto; font-family: Georgia, serif; color: #f1e4cc; }
+      #pause.show { display: flex; }
+      #pause .panel { width: min(440px, 90vw); padding: 26px 30px; background: rgba(24,16,10,0.96); border: 1px solid rgba(246,215,154,0.38); box-shadow: 0 20px 60px rgba(0,0,0,0.75); }
+      #pause .head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 18px; }
+      #pause h2 { margin: 0; color: #f6d79a; font-weight: normal; letter-spacing: 0.24em; text-transform: uppercase; font-size: 22px; }
+      #pause .close { cursor: pointer; font-size: 20px; opacity: 0.7; }
+      #pause .close:hover { opacity: 1; }
+      #pause .sec { margin-top: 16px; }
+      #pause label { display: flex; justify-content: space-between; font-size: 13px; letter-spacing: 0.14em; text-transform: uppercase; color: #f6d79a; margin-bottom: 8px; }
+      #pause label span { color: #f1e4cc; opacity: 0.85; font-size: 13px; letter-spacing: 0.05em; }
+      #pause .segs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+      #pause button { font-family: inherit; font-size: 14px; letter-spacing: 0.1em; color: #f1e4cc; background: rgba(246,215,154,0.06); border: 1px solid rgba(246,215,154,0.3); padding: 8px 10px; cursor: pointer; transition: background 0.15s, border-color 0.15s; }
+      #pause button:hover { background: rgba(246,215,154,0.16); }
+      #pause button.active { background: rgba(246,215,154,0.24); border-color: #f6d79a; color: #f6d79a; }
+      #pause .desc { margin-top: 7px; font-size: 12px; opacity: 0.72; line-height: 1.45; }
+      #pause input[type="range"] { width: 100%; accent-color: #f6d79a; cursor: pointer; }
+      #pause .toggles { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 16px; }
+      #pause .resume { width: 100%; margin-top: 20px; padding: 10px; text-transform: uppercase; letter-spacing: 0.2em; border-color: rgba(246,215,154,0.55); color: #f6d79a; }
+      #pause .hint { margin-top: 10px; text-align: center; font-size: 12px; opacity: 0.65; }
+      #pause kbd { font-family: inherit; border: 1px solid rgba(241,228,204,0.5); border-radius: 3px; padding: 0 5px; font-size: 11px; }
+    </style>
+  </head>
+  <body>
+    <div id="loading">BUILDING THE VALLEY…</div>
+    <div id="vignette"></div>
+    <div class="hud">
+      <div id="slowmo"></div>
+      <div id="hurt"></div>
+      <div id="dmgDir"></div>
+      <div id="objective" class="hud-fade"></div>
+      <div id="bountyObj" class="hud-fade"></div>
+      <div id="wanted"></div>
+      <div id="pauseBtn" class="hud-fade" title="Settings (Esc)">⚙</div>
+      <div id="infoBtn" class="hud-fade" title="Journal (I)">i</div>
+      <div id="money" class="hud-fade"></div>
+      <div id="weather" class="hud-fade"></div>
+      <div id="toast"></div>
+      <div id="marker"><div class="label"></div><div class="pin"></div></div>
+      <div id="crosshair"></div>
+      <div id="hitmarker"></div>
+      <div id="marks"></div>
+      <div id="ammo"><div class="rounds"></div><div id="reloadBar"><div></div></div><div id="steady"><div></div></div></div>
+      <div id="letterbox"></div>
+      <div id="duelText"></div>
+      <div id="duelZones"><div class="zone" id="zoneChest"></div><div class="zone" id="zoneHand"></div></div>
+      <div id="duelCross"></div>
+      <div id="dead">YOU DIED</div>
+      <div id="prompt"></div>
+      <div id="gait"><div class="name">Walk</div><div id="stamina"><div></div></div></div>
+      <div id="fps"></div>
+      <div id="help" style="display:none">
+        WASD move · Shift run / gallop · C pace · E mount / interact · H whistle<br />
+        Right mouse or F aim · Click shoot · R reload · hold Q while aiming: Steady Hand<br />
+        [ ] time of day · K change weather · O ambient occlusion · F3 fps · Esc pause / settings
+      </div>
+    </div>
+    <div id="shop"></div>
+    <div id="dialogue"></div>
+    <div id="info"></div>
+    <div id="mapWrap"><canvas id="map"></canvas><div class="hint"><kbd>M</kbd> close map</div></div>
+    <div id="pause">
+      <div class="panel">
+        <div class="head"><h2>Settings</h2><span class="close" data-act="resume">✕</span></div>
+        <div class="sec">
+          <label>Graphics Quality <span id="pauseQualTag"></span></label>
+          <div class="segs">
+            <button type="button" data-quality="low">Low</button>
+            <button type="button" data-quality="med">Med</button>
+            <button type="button" data-quality="high">High</button>
+          </div>
+          <div class="desc" id="pauseQualDesc"></div>
+        </div>
+        <div class="sec">
+          <label>Audio Volume <span id="pauseVolLabel">80%</span></label>
+          <input type="range" id="pauseVol" min="0" max="100" step="1" value="80" />
+        </div>
+        <div class="toggles">
+          <button type="button" id="pauseAimBtn" data-act="autoaim">Auto-aim: ON</button>
+          <button type="button" id="pauseFpsBtn" data-act="fps">FPS HUD: OFF</button>
+        </div>
+        <div class="toggles">
+          <button type="button" id="pauseSaveBtn" data-act="save">Save Game</button>
+          <button type="button" class="resume" style="margin-top:0" data-act="resume">Resume</button>
+        </div>
+        <div class="controls">
+          <kbd>WASD</kbd> Move · <kbd>Shift</kbd> Sprint/Gallop · <kbd>C</kbd> Pace · <kbd>E</kbd> Mount/Interact · <kbd>H</kbd> Whistle<br>
+          <kbd>RMB</kbd>/<kbd>F</kbd> Aim · <kbd>Click</kbd> Shoot · <kbd>R</kbd> Reload · <kbd>Q</kbd> Steady Hand · <kbd>1</kbd><kbd>2</kbd><kbd>3</kbd> Guns<br>
+          <kbd>M</kbd> Map · <kbd>I</kbd> Journal · <kbd>B</kbd> Bribe · <kbd>K</kbd> Weather · <kbd>[ ]</kbd> Time · <kbd>Esc</kbd> Pause
+        </div>
+        <div class="hint"><kbd>Esc</kbd> Resume</div>
+      </div>
+    </div>
+    <div id="ending"><div class="big">LAST SUNDOWN</div><div class="small">Silas Crane rides no more. The valley breathes again, and the stranger from the west has a home in Dustwater, for as long as the bounty board has work.</div></div>
+    <div id="poster">
+      <h2>WANTED</h2>
+      <div class="doa">DEAD OR ALIVE</div>
+      <div class="name" id="posterName"></div>
+      <div class="crime" id="posterCrime"></div>
+      <div class="where" id="posterWhere"></div>
+      <div class="rewards"><div>DEAD<b id="posterDead"></b></div><div>ALIVE<b id="posterAlive"></b></div></div>
+      <div class="keys"><kbd>E</kbd> Take the job &nbsp;&nbsp; <kbd>X</kbd> Leave it</div>
+    </div>
+    <div id="overlay">
+      <h1>LAST SUNDOWN</h1>
+      <div class="sub">A frontier western</div>
+      <div class="titleBtns">
+        <button type="button" id="playBtn" class="titleBtn primary">Ride Out</button>
+        <button type="button" id="newgame" class="titleBtn">New Game</button>
+        <button type="button" id="titleSettingsBtn" class="titleBtn">Settings</button>
+      </div>
+      <div class="go" style="display:none">CLICK TO RIDE</div>
+      <div class="keys">
+        <kbd>W A S D</kbd> walk &nbsp; <kbd>Shift</kbd> run / gallop &nbsp; <kbd>E</kbd> mount / interact &nbsp; <kbd>H</kbd> whistle<br />
+        <kbd>Right mouse</kbd> or <kbd>F</kbd> aim &nbsp; <kbd>Click</kbd> shoot &nbsp; <kbd>R</kbd> reload &nbsp; hold <kbd>Q</kbd> while aiming: Steady Hand<br />
+        Talk to folks with <b>!</b> for story &amp; jobs, or check the Sheriff&rsquo;s bounty board. <kbd>M</kbd> map · <kbd>I</kbd> journal · <kbd>Esc</kbd> pause.
+      </div>
+      <div id="aaToggle">Auto-aim: <b>ON</b> <span>(click to change · T in game)</span></div>
+    </div>
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>

@@ -1,0 +1,160 @@
+import * as THREE from 'three';
+import { Outlaw } from './npc.js';
+import { heightAt, slopeAt, townDist } from './terrain.js';
+
+const $ = (id) => document.getElementById(id);
+const _away = new THREE.Vector3();
+const LAWMAN = { coat: 0x2c2a2e, shirt: 0xb8b0a0, hat: 0x6a5a40, bandana: 0x23345a, longCoat: false };
+
+// Crime, wanted stars, deputies who hunt you, paying off and bribery.
+export class Law {
+  constructor({ scene, town, audio }) {
+    this.scene = scene;
+    this.town = town;
+    this.audio = audio;
+    this.stars = 0; // 0-3: how hard the law is chasing right now
+    this.bounty = 0; // $ on your head in Dustwater (stays until paid)
+    this.lawmen = [];
+    this.unseen = 0;
+    this.spawnT = 0;
+    this.onChange = () => {};
+    this.toast = () => {};
+  }
+
+  crime(kind) {
+    const add = { shot: [1, 25], kill: [2, 75], lawman: [2, 120] }[kind] || [1, 10];
+    const before = this.stars;
+    this.stars = Math.min(3, this.stars + add[0]);
+    this.bounty += add[1];
+    this.unseen = 0;
+    if (before === 0) this.toast(`<b>WANTED</b> · $${this.bounty} on your head`);
+    this.onChange();
+  }
+
+  get nearestLawman() {
+    return this.nearest?.npc || null;
+  }
+
+  // Pay at the Sheriff's office.
+  payOff(missions) {
+    if (this.bounty <= 0) return 'You owe the law nothing.';
+    if (missions.money < this.bounty) return `You need $${this.bounty} to clear your name.`;
+    missions.money -= this.bounty;
+    const paid = this.bounty;
+    this.clear();
+    missions.updateMoney();
+    this.onChange();
+    return `Paid off your $${paid} bounty. Your name is clean.`;
+  }
+
+  bribeCost() {
+    return Math.round(this.bounty * 1.5 + 20);
+  }
+
+  // B near a deputy: pricier, but on the spot.
+  bribe(missions, playerPos) {
+    if (this.stars === 0 && this.bounty === 0) return null;
+    const near = this.lawmen.some((l) => l.alive && l.pos.distanceTo(playerPos) < 25);
+    if (!near) return 'Get closer to a deputy to try a bribe.';
+    const cost = this.bribeCost();
+    if (missions.money < cost) return `The deputy wants $${cost}. You don't have it.`;
+    missions.money -= cost;
+    this.clear();
+    missions.updateMoney();
+    this.audio.play('leather', 0.6);
+    this.onChange();
+    return `The deputy pockets <b>$${cost}</b> and looks the other way.`;
+  }
+
+  clear() {
+    this.stars = 0;
+    this.bounty = 0;
+    this.unseen = 0;
+    for (const l of this.lawmen) l.leaving = true;
+  }
+
+  spawnLawman(near) {
+    for (let i = 0; i < 20; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const r = 55 + Math.random() * 30;
+      const x = near.x + Math.cos(a) * r;
+      const z = near.z + Math.sin(a) * r;
+      if (slopeAt(x, z) > 0.5) continue;
+      const o = new Outlaw(this.scene, x, z, { palette: LAWMAN });
+      o.isLaw = true;
+      o.state = 'combat';
+      o.hp = 90;
+      o.fireTimer = 2.5 + Math.random() * 2;
+      this.lawmen.push(o);
+      return o;
+    }
+    return null;
+  }
+
+  update(dt, t, ctx) {
+    const me = ctx.player;
+    // Coming back to town with a price on your head gets you recognised.
+    if (this.stars === 0 && this.bounty > 0 && townDist(me.x, me.z) < 5 && !this.recognised) {
+      this.recognised = true;
+      this.stars = 1;
+      this.toast('A deputy recognises you. <kbd>B</kbd> bribe him, or pay at the Sheriff.');
+    }
+    if (townDist(me.x, me.z) > 40) this.recognised = false;
+
+    // Keep enough deputies on your tail.
+    const want = this.stars * 2;
+    const active = this.lawmen.filter((l) => l.alive && !l.leaving);
+    this.spawnT -= dt;
+    if (active.length < want && this.spawnT <= 0) {
+      this.spawnLawman(me);
+      this.spawnT = 4;
+    }
+
+    let seen = false;
+    let best = null;
+    for (const l of this.lawmen) {
+      const d = l.pos.distanceTo(me);
+      if (l.leaving) {
+        // Walk off and vanish.
+        l.state = 'idle';
+        l.leaveT = (l.leaveT || 0) + dt;
+        l.r.animate(dt, 1.4, false, t);
+        _away.set(l.pos.x - me.x, 0, l.pos.z - me.z).normalize();
+        l.pos.addScaledVector(_away, 1.4 * dt);
+        l.pos.y = heightAt(l.pos.x, l.pos.z);
+        l.root.position.copy(l.pos);
+        l.root.rotation.set(0, Math.atan2(_away.x, _away.z), 0);
+        continue;
+      }
+      l.update(dt, t, ctx);
+      if (l.alive && d < 120) seen = true;
+      if (l.alive && (!best || d < best.d)) best = { npc: l, d };
+    }
+    this.nearest = best;
+    // Out of sight long enough and far away: the chase is called off.
+    if (this.stars > 0) {
+      this.unseen = seen ? 0 : this.unseen + dt;
+      if (this.unseen > 25) {
+        this.stars = 0;
+        for (const l of this.lawmen) l.leaving = true;
+        this.toast(`You lost the law. <b>$${this.bounty}</b> still on your head in Dustwater.`);
+        this.onChange();
+      }
+    }
+    // Clean up.
+    this.lawmen = this.lawmen.filter((l) => {
+      const gone = (l.leaving && l.leaveT > 8) || (!l.alive && l.deadT > 40);
+      if (gone) l.remove();
+      return !gone;
+    });
+
+    // HUD.
+    const el = $('wanted');
+    if (this.stars > 0 || this.bounty > 0) {
+      el.style.display = 'block';
+      const stars = '★'.repeat(this.stars) + '☆'.repeat(3 - this.stars);
+      const near = best && best.d < 25;
+      el.innerHTML = `<div class="stars">${stars}</div><div>$${this.bounty} bounty on your head</div><div class="dim">${near ? `<kbd>B</kbd> bribe the deputy ($${this.bribeCost()}) · ` : ''}pay off at the Sheriff</div>`;
+    } else el.style.display = 'none';
+  }
+}
