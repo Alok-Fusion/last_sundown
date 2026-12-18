@@ -24,7 +24,7 @@ export const WEAPONS = {
   revolver: { name: 'Revolver', mag: 6, dmg: 55, head: 200, rate: 0.32, reload: 1.6, spread: 0.004, hip: 0.05, pellets: 1, range: 300, fov: 42, flash: 0.55, vel: 240, drop: 9.8, drag: 0.25, recoilPitch: 0.028, sway: 0.0035, sound: 'revolver' },
   rifle: { name: 'Lever-Action Rifle', mag: 10, dmg: 95, head: 250, rate: 0.75, reload: 2.6, spread: 0.0012, hip: 0.07, pellets: 1, range: 450, fov: 26, flash: 0.7, vel: 420, drop: 9.8, drag: 0.12, recoilPitch: 0.042, sway: 0.0045, sound: 'rifle' },
   shotgun: { name: 'Double-Barrel Shotgun', mag: 2, dmg: 24, head: 40, rate: 0.45, reload: 2.2, spread: 0.072, hip: 0.11, pellets: 9, range: 65, fov: 46, flash: 1.0, vel: 210, drop: 9.8, drag: 0.9, recoilPitch: 0.065, sway: 0.003, sound: 'shotgun' },
-  sharps: { name: 'Sharps Buffalo Rifle', mag: 1, dmg: 165, head: 350, rate: 0.9, reload: 1.75, spread: 0.0005, hip: 0.08, pellets: 1, range: 600, fov: 19, flash: 0.85, vel: 520, drop: 9.8, drag: 0.08, recoilPitch: 0.058, sway: 0.005, sound: 'rifle' },
+  sharps: { name: 'Sharps Buffalo Rifle', mag: 1, dmg: 165, head: 350, rate: 0.9, reload: 1.75, spread: 0.0005, hip: 0.08, pellets: 1, range: 600, fov: 19, flash: 0.85, vel: 520, drop: 9.8, drag: 0.08, recoilPitch: 0.058, sway: 0.005, sound: 'sharps' },
 };
 
 export class Combat {
@@ -167,6 +167,7 @@ export class Combat {
   fire(npcs, muzzle, spread, forced = null) {
     if (this.reloadT > 0 || this.cooldown > 0) return null;
     if (this.ammo <= 0) {
+      this.audio.dryFire?.();
       this.reload();
       return null;
     }
@@ -175,8 +176,8 @@ export class Combat {
     this.cooldown = forced ? 0 : W.rate;
     this.audio.gunshot(0, W.sound);
     this.muzzleFlash(muzzle, W.flash);
-    this.kick = W.pellets > 1 ? 1.85 : W.sound === 'rifle' ? 1.45 : 1.05;
-    this.shake = Math.max(this.shake, W.pellets > 1 ? 0.45 : W.sound === 'rifle' ? 0.28 : 0.18);
+    this.kick = W.pellets > 1 ? 1.85 : (W.sound === 'rifle' || W.sound === 'sharps') ? 1.45 : 1.05;
+    this.shake = Math.max(this.shake, W.pellets > 1 ? 0.45 : (W.sound === 'rifle' || W.sound === 'sharps') ? 0.32 : 0.18);
     this.recoilPitch += W.recoilPitch * (forced ? 0.4 : 1);
 
     // Steady Hand shots are deliberate, so they always drop a man.
@@ -354,6 +355,7 @@ export class Combat {
               this.hitstopT = 0.025;
             }
             hitMarker(h.part === 'head' || killed);
+            this.audio.impact?.(h.part === 'head' ? 0.45 : 0.3);
             this.onHit?.(h);
             hitDone = true;
           } else {

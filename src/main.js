@@ -6,7 +6,7 @@ import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js'
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 
-import { createTerrain, heightAt, slopeAt, riverDist, RIVER_HALF, forestMask, mesaMask, townDist } from './terrain.js';
+import { createTerrain, heightAt, slopeAt, riverDist, RIVER_HALF, forestMask, mesaMask, townDist, SETTLEMENTS } from './terrain.js';
 import { setTextureQuality, whenTexturesReady } from './textures.js';
 import { Environment } from './environment.js';
 import { createVegetation, windU } from './vegetation.js';
@@ -27,6 +27,7 @@ import { Quests } from './quests.js';
 import { UI } from './ui.js';
 import { WEAPONS } from './combat.js';
 import { Wildlife } from './wildlife.js';
+import { Outlaw } from './npc.js';
 import { bridgeHeight, roadDist } from './roads.js';
 
 const $ = (id) => document.getElementById(id);
@@ -150,6 +151,7 @@ const SAVE_KEY = 'last-sundown-save-v1';
 const state = { owned: [], look: 'look_default', coat: 'coat_bay', weapon: 'revolver', autoAim: true };
 let restored = false;
 let colliders = [];
+let vegColliders = [];
 let dustAcc = 0;
 const audio = new Audio();
 if (typeof savedSettings?.volume === 'number') audio.setVolume(savedSettings.volume);
@@ -193,6 +195,7 @@ async function buildWorld() {
   town = createTown(scene, quality);
   weather = new Weather({ scene, env, audio, terrainUniforms: terrain.userData.uniforms, river, town, quality });
   colliders = town.colliders;
+  vegColliders = veg.colliders || [];
   hoofDust = new HoofDust(scene, quality === 'high' ? 500 : 300);
 
   setLoadProgress(80, 'Populating wildlife, riders & wagons…');
@@ -423,6 +426,29 @@ async function setQuality(next) {
 }
 
 const posterOpen = () => missions && missions.state === 'poster';
+const isTouch = 'ontouchstart' in window || navigator.maxTouchPoints > 0;
+if (isTouch) document.body.classList.add('touch');
+const joy = { id: null, cx: 0, cy: 0, x: 0, y: 0, sprint: false };
+let touchSteady = false;
+
+function interactAction() {
+  const at = player.mounted ? steed.pos : player.pos;
+  const shopName = nearShop(at);
+  const ns = law.nearestStation(at);
+  const nearFolk = town.folk.find((f) => f.alive && f.flee <= 0 && f.r.root.position.distanceTo(at) < 3.0);
+  if (quests.interact(at, steed.pos)) {
+    // a conversation or quest item
+  } else if (missions.interact(at, steed.pos)) {
+    // handled by the bounty system
+  } else if (law.bounty > 0 && ns && ns.dist < 4.2) {
+    missions.toast(law.payOff(missions));
+  } else if (shopName && !player.mounted) shop.show(shopName);
+  else if (!player.mounted && steed.pos.distanceTo(at) < 3.2 && !steed.dead) mountRider();
+  else if (player.mounted) dismountRider();
+  else if (nearFolk) {
+    missions.toast(`“${town.randomLine({ wanted: law.bounty > 0, storm: weather.cur.storm, dusk: env.dusk })}”`, 3600);
+  } else toggleMount();
+}
 
 window.addEventListener('keydown', (e) => {
   const k = e.code;
@@ -478,24 +504,7 @@ window.addEventListener('keydown', (e) => {
     if (k === 'KeyX' || k === 'Escape') missions.closePoster();
     return;
   }
-  if (k === 'KeyE') {
-    const at = player.mounted ? steed.pos : player.pos;
-    const shopName = nearShop(at);
-    const ns = law.nearestStation(at);
-    const nearFolk = town.folk.find((f) => f.alive && f.flee <= 0 && f.r.root.position.distanceTo(at) < 3.0);
-    if (quests.interact(at, steed.pos)) {
-      // a conversation or quest item
-    } else if (missions.interact(at, steed.pos)) {
-      // handled by the bounty system
-    } else if (law.bounty > 0 && ns && ns.dist < 4.2) {
-      missions.toast(law.payOff(missions));
-    } else if (shopName && !player.mounted) shop.show(shopName);
-    else if (!player.mounted && steed.pos.distanceTo(at) < 3.2 && !steed.dead) mountRider();
-    else if (player.mounted) dismountRider();
-    else if (nearFolk) {
-      missions.toast(`“${town.randomLine({ wanted: law.bounty > 0, storm: weather.cur.storm, dusk: env.dusk })}”`, 3600);
-    } else toggleMount();
-  }
+  if (k === 'KeyE') interactAction();
   if (k === 'KeyH') whistle();
   if (k === 'KeyR') combat.reload();
   if (k === 'KeyF') fight.aimToggle = !fight.aimToggle;
@@ -529,6 +538,10 @@ const overlay = $('overlay');
 let dragLook = false;
 let dragging = false;
 function lockPointer() {
+  if (isTouch) {
+    dragLook = true;
+    return;
+  }
   if (dragLook) return;
   try {
     const p = renderer.domElement.requestPointerLock();
@@ -620,8 +633,23 @@ function dismountRider() {
   player.yawRate = 0;
   horse.saddleAnchor.remove(rider.root);
   scene.add(rider.root);
-  const left = new THREE.Vector3(Math.cos(steed.yaw), 0, -Math.sin(steed.yaw));
-  player.pos.copy(steed.pos).addScaledVector(left, 1.1);
+  const dirs = [
+    new THREE.Vector3(Math.cos(steed.yaw), 0, -Math.sin(steed.yaw)),
+    new THREE.Vector3(-Math.cos(steed.yaw), 0, Math.sin(steed.yaw)),
+    new THREE.Vector3(-Math.sin(steed.yaw), 0, -Math.cos(steed.yaw)),
+    new THREE.Vector3(Math.sin(steed.yaw), 0, Math.cos(steed.yaw)),
+  ];
+  let placed = false;
+  for (const d of dirs) {
+    const cx = steed.pos.x + d.x * 1.15;
+    const cz = steed.pos.z + d.z * 1.15;
+    if (!blocked(cx, cz, 0.35)) {
+      player.pos.set(cx, groundAt(cx, cz), cz);
+      placed = true;
+      break;
+    }
+  }
+  if (!placed) player.pos.copy(steed.pos);
   player.yaw = steed.yaw;
   steed.level = 0;
   audio.mount();
@@ -847,36 +875,62 @@ function wrapAngle(a) {
 }
 
 function blocked(x, z, r) {
-  for (const c of colliders) if (x > c.minX - r && x < c.maxX + r && z > c.minZ - r && z < c.maxZ + r) return true;
+  for (const c of colliders) {
+    if (x > c.minX - r && x < c.maxX + r && z > c.minZ - r && z < c.maxZ + r) return true;
+  }
+  for (const vc of vegColliders) {
+    const dx = x - vc.x;
+    const dz = z - vc.z;
+    const rr = vc.r + r;
+    if (dx * dx + dz * dz < rr * rr) return true;
+  }
+  if (town?.travellers) {
+    for (const tr of town.travellers) {
+      if (!tr.root.visible) continue;
+      const trR = (tr.wheels ? 1.75 : 0.7) + r;
+      const dx = x - tr.root.position.x;
+      const dz = z - tr.root.position.z;
+      if (dx * dx + dz * dz < trR * trR) return true;
+    }
+  }
   return false;
 }
 
 // Moves an entity along (dx,dz) unless the ground is too steep or a wall is in the way.
 function tryMove(pos, dx, dz, maxSlope, radius = 0.4) {
-  const nx = pos.x + dx;
-  const nz = pos.z + dz;
-  if (Math.hypot(nx, nz) > 880) return false;
-  if (slopeAt(nx, nz) > maxSlope && heightAt(nx, nz) > heightAt(pos.x, pos.z)) return false;
-  if (blocked(nx, nz, radius)) {
-    // Slide along walls.
-    if (!blocked(nx, pos.z, radius)) pos.x = nx;
-    else if (!blocked(pos.x, nz, radius)) pos.z = nz;
-    else return false;
-    return true;
+  const dist = Math.hypot(dx, dz);
+  if (dist < 1e-6) return true;
+  const steps = Math.max(1, Math.ceil(dist / (radius * 0.6)));
+  const sx = dx / steps;
+  const sz = dz / steps;
+  let anyMoved = false;
+  for (let i = 0; i < steps; i++) {
+    const nx = pos.x + sx;
+    const nz = pos.z + sz;
+    if (Math.hypot(nx, nz) > 880) break;
+    if (slopeAt(nx, nz) > maxSlope && heightAt(nx, nz) > heightAt(pos.x, pos.z)) break;
+    if (blocked(nx, nz, radius)) {
+      if (!blocked(nx, pos.z, radius)) { pos.x = nx; anyMoved = true; }
+      else if (!blocked(pos.x, nz, radius)) { pos.z = nz; anyMoved = true; }
+      else break;
+    } else {
+      pos.x = nx;
+      pos.z = nz;
+      anyMoved = true;
+    }
   }
-  pos.x = nx;
-  pos.z = nz;
-  return true;
+  return anyMoved;
 }
 
 const isAiming = () => (fight.aimHeld || fight.aimToggle) && !paused && !fight.dead && !duel.active && !posterOpen() && !(ui && ui.open) && !(quests && quests.dialogue);
 
 // ---------------------------------------------------------------- combat
 function allTargets() {
-  return [...missions.npcs, ...quests.hostiles, ...law.lawmen, ...town.folk, ...wildlife.targets];
+  return [...missions.npcs, ...quests.hostiles, ...law.lawmen, ...raiders, ...town.folk, ...wildlife.targets];
 }
 function hostileTargets() {
-  return [...missions.npcs, ...quests.hostiles, ...(law.stars > 0 ? law.lawmen : []), ...wildlife.hostiles].filter((n) => n.alive && n.state !== 'surrendered' && n.state !== 'duel');
+  const armedFolk = town.folk.filter((f) => f.alive && f.state === 'combat');
+  return [...missions.npcs, ...quests.hostiles, ...raiders, ...armedFolk, ...(law.stars > 0 ? law.lawmen : []), ...wildlife.hostiles].filter((n) => n.alive && n.state !== 'surrendered' && n.state !== 'duel');
 }
 
 function selectWeapon(id) {
@@ -976,6 +1030,77 @@ function enemyShoot(npc, dist) {
   }
 }
 
+let raiders = [];
+let raidTimer = 55;
+let raidCenter = null;
+let raidAwayT = 0;
+
+function clearRaid() {
+  for (const r of raiders) r.remove();
+  raiders = [];
+  raidCenter = null;
+  raidAwayT = 0;
+}
+
+function updateRaids(dt, t, me, npcCtx) {
+  if (!started || duel.active || fight.dead) return;
+  if (!raiders.length) {
+    raidTimer -= dt;
+    if (raidTimer <= 0) {
+      raidTimer = 95 + Math.random() * 55;
+      const towns = [{ name: 'Dustwater', x: 0, z: 0 }, ...SETTLEMENTS];
+      let best = towns[0];
+      let bestD = Infinity;
+      for (const tw of towns) {
+        const d = Math.hypot(me.x - tw.x, me.z - tw.z);
+        if (d < bestD) { bestD = d; best = tw; }
+      }
+      if (bestD < 140) {
+        const count = 3 + (Math.random() < 0.4 ? 1 : 0);
+        const angBase = Math.random() * Math.PI * 2;
+        for (let i = 0; i < count; i++) {
+          const a = angBase + (i - 1) * 0.25;
+          const r = 42 + Math.random() * 14;
+          const rx = best.x + Math.cos(a) * r;
+          const rz = best.z + Math.sin(a) * r;
+          const o = new Outlaw(scene, rx, rz, { look: i });
+          o.state = 'combat';
+          o.hp = 90;
+          o.isRaider = true;
+          o.fireTimer = 1.8 + Math.random() * 1.5;
+          raiders.push(o);
+        }
+        raidCenter = new THREE.Vector3(best.x, 0, best.z);
+        raidAwayT = 0;
+        town.alarm(raidCenter, 75, false);
+        missions.toast(`<b>BANDIT RAID!</b> Outlaws are attacking ${best.name}!`, 4500);
+        audio.sting?.();
+      }
+    }
+    return;
+  }
+
+  let aliveCount = 0;
+  for (const r of raiders) {
+    r.update(dt, t, npcCtx);
+    if (r.alive) aliveCount++;
+  }
+  if (aliveCount === 0) {
+    clearRaid();
+    missions.money += 60;
+    missions.updateMoney();
+    saveGame();
+    missions.toast('<b>RAID REPELLED!</b> The town rewards you <b>$60</b>.', 4200);
+    return;
+  }
+  if (raidCenter && Math.hypot(me.x - raidCenter.x, me.z - raidCenter.z) > 165) {
+    raidAwayT += dt;
+    if (raidAwayT > 25) clearRaid();
+  } else {
+    raidAwayT = 0;
+  }
+}
+
 function die() {
   fight.dead = true;
   fight.deadT = 0;
@@ -985,12 +1110,13 @@ function die() {
 
 function respawn() {
   fight.dead = false;
-  law.stars = 0;
-  for (const l of law.lawmen) l.leaving = true;
+  const hadRecord = law.stars > 0 || law.bounty > 0;
+  law.clear();
+  law.onChange();
   $('dead').classList.remove('show');
   combat.reset();
   $('hurt').style.opacity = '0';
-  missions.fail('You came to in Dustwater. The trail went cold.');
+  missions.fail(hadRecord ? 'You were gunned down in Dustwater. Your criminal record was wiped clean.' : 'You came to in Dustwater. The trail went cold.');
   player.pos.copy(town.spawn);
   player.vx = 0;
   player.vz = 0;
@@ -1005,7 +1131,8 @@ function respawn() {
 
 function surfaceAt(x, z) {
   const onBridge = bridgeHeight(x, z) > heightAt(x, z) + 0.05;
-  if (!onBridge && riverDist(x, z) < RIVER_HALF + 0.5) return 'water';
+  if (onBridge) return 'wood';
+  if (riverDist(x, z) < RIVER_HALF + 0.5) return 'water';
   if (slopeAt(x, z) > 0.34 || mesaMask(x, z) > 0.45) return 'rock';
   if (roadDist(x, z) < 5 || townDist(x, z) < 2) return 'dirt';
   if (forestMask(x, z) > 0.2 || riverDist(x, z) < 34) return 'grass';
@@ -1045,11 +1172,11 @@ function updatePlayerOnFoot(dt, aiming) {
   _f.set(-Math.sin(cam.yaw), 0, -Math.cos(cam.yaw));
   _r.set(-_f.z, 0, _f.x);
   const frozen = shop.open || posterOpen() || ui.open || !!quests.dialogue;
-  const fwd = frozen ? 0 : (keys.has('KeyW') ? 1 : 0) - (keys.has('KeyS') ? 1 : 0);
-  const side = frozen ? 0 : (keys.has('KeyD') ? 1 : 0) - (keys.has('KeyA') ? 1 : 0);
+  const fwd = frozen ? 0 : THREE.MathUtils.clamp(((keys.has('KeyW') ? 1 : 0) - (keys.has('KeyS') ? 1 : 0)) - joy.y, -1, 1);
+  const side = frozen ? 0 : THREE.MathUtils.clamp(((keys.has('KeyD') ? 1 : 0) - (keys.has('KeyA') ? 1 : 0)) + joy.x, -1, 1);
   _v.set(0, 0, 0).addScaledVector(_f, fwd).addScaledVector(_r, side);
-  const moving = _v.lengthSq() > 0 && !fight.dead;
-  const run = (keys.has('ShiftLeft') || keys.has('ShiftRight')) && !aiming;
+  const moving = _v.lengthSq() > 0.02 && !fight.dead;
+  const run = (keys.has('ShiftLeft') || keys.has('ShiftRight') || joy.sprint) && !aiming;
   const targetSpeed = moving ? (run ? 5.2 : aiming ? 1.5 : 1.75) : 0;
 
   let tvx = 0;
@@ -1113,8 +1240,8 @@ function updateHorse(dt) {
   let braking = false;
   if (player.mounted && !fight.dead) {
     // W rides at the cruise gait; holding Shift spurs into a gallop until the horse is winded.
-    const shift = keys.has('ShiftLeft') || keys.has('ShiftRight');
-    const w = keys.has('KeyW') || shift;
+    const shift = keys.has('ShiftLeft') || keys.has('ShiftRight') || joy.sprint;
+    const w = keys.has('KeyW') || shift || joy.y < -0.2;
     steed.level = w ? (shift && !steed.winded ? 4 : steed.cruise) : 0;
     if (steed.level === 4 && Math.abs(steed.speed) > GAIT_SPEEDS.canter * 0.85) {
       steed.stamina -= dt * 0.08 * (steed.drainMul ?? 1);
@@ -1128,11 +1255,11 @@ function updateHorse(dt) {
       if (steed.winded && steed.stamina > 0.38) steed.winded = false;
     }
     target = w ? GAIT_SPEEDS[['stand', 'walk', 'trot', 'canter', 'gallop'][steed.level]] : 0;
-    if (!w && keys.has('KeyS')) {
+    if (!w && (keys.has('KeyS') || joy.y > 0.35)) {
       target = -1.2; // back up
       braking = steed.speed > 0.2;
     }
-    turn = (keys.has('KeyA') ? 1 : 0) - (keys.has('KeyD') ? 1 : 0);
+    turn = THREE.MathUtils.clamp(((keys.has('KeyA') ? 1 : 0) - (keys.has('KeyD') ? 1 : 0)) - joy.x, -1, 1);
   } else if (steed.called) {
     const dx = player.pos.x - steed.pos.x;
     const dz = player.pos.z - steed.pos.z;
@@ -1441,7 +1568,7 @@ function tick(fixedDt) {
 
   const aiming = isAiming();
   // Slow-mo from Steady Hand, hitstop on kills/headshots, or the duel.
-  let ts = combat.updateSteady(realDt, keys.has('KeyQ'), aiming);
+  let ts = combat.updateSteady(realDt, keys.has('KeyQ') || touchSteady, aiming);
   if (combat.hitstopT > 0 && !duel.active) ts = Math.min(ts, 0.08);
   if (duel.active) ts = duel.update(realDt, rider, t);
   fight.timeScale = THREE.MathUtils.damp(fight.timeScale, ts, 16, realDt);
@@ -1493,6 +1620,8 @@ function tick(fixedDt) {
     duelSource = 'quest';
   }
   law.update(dt, t, npcCtx);
+  updateRaids(dt, t, me, npcCtx);
+  if (started && !paused && !fight.dead && !duel.active) town.threaten(me, aiming, env.dusk);
   if (quests.money) {
     missions.money += quests.money;
     quests.money = 0;
@@ -1523,7 +1652,14 @@ function tick(fixedDt) {
     idleTime += realDt;
   }
   document.body.classList.toggle('hud-idle', started && idleTime > 6 && !paused);
-  town.update(dt, t, camera.position, env.dusk, weather.cur.storm);
+  document.body.classList.toggle('playing', started && !paused && !fight.dead && !shop.open && !ui.open && !posterOpen() && !quests.dialogue);
+  if (isTouch) {
+    $('tAim')?.classList.toggle('active', aiming);
+    $('tSteady')?.classList.toggle('active', combat.steadyOn);
+    const tp = $('tPace');
+    if (tp) tp.style.display = player.mounted ? 'flex' : 'none';
+  }
+  town.update(dt, t, camera.position, env.dusk, weather.cur.storm, npcCtx);
   wildlife.update(dt, t, me, camera.position, curSpeed);
   river2.update(t, weather.cur.rain);
   const wx = weather.update(dt, t, camera.position);
@@ -1668,6 +1804,132 @@ $('pauseVol')?.addEventListener('input', (e) => {
   if (volLabel) volLabel.textContent = `${Math.round(audio.volume * 100)}%`;
   saveSettings();
 });
+
+// ---- Mobile touch joystick, look drag, pinch-zoom, double-tap & action buttons
+if (isTouch) {
+  const joyEl = $('joy');
+  const knob = $('joyKnob');
+  const maxR = 42;
+  const resetJoy = () => {
+    joy.id = null;
+    joy.x = joy.y = 0;
+    joy.sprint = false;
+    if (knob) knob.style.transform = 'translate(0px, 0px)';
+  };
+  joyEl?.addEventListener('touchstart', (e) => {
+    e.preventDefault();
+    const t = e.changedTouches[0];
+    const r = joyEl.getBoundingClientRect();
+    joy.id = t.identifier;
+    joy.cx = r.left + r.width / 2;
+    joy.cy = r.top + r.height / 2;
+  }, { passive: false });
+  joyEl?.addEventListener('touchmove', (e) => {
+    e.preventDefault();
+    for (const t of e.changedTouches) {
+      if (t.identifier !== joy.id) continue;
+      let dx = t.clientX - joy.cx;
+      let dy = t.clientY - joy.cy;
+      const d = Math.hypot(dx, dy);
+      if (d > maxR) {
+        dx = (dx / d) * maxR;
+        dy = (dy / d) * maxR;
+      }
+      joy.x = dx / maxR;
+      joy.y = dy / maxR;
+      joy.sprint = d > maxR * 0.82;
+      if (knob) knob.style.transform = `translate(${dx}px, ${dy}px)`;
+    }
+  }, { passive: false });
+  joyEl?.addEventListener('touchend', (e) => {
+    for (const t of e.changedTouches) if (t.identifier === joy.id) resetJoy();
+  });
+  joyEl?.addEventListener('touchcancel', resetJoy);
+
+  let lookId = null;
+  let lx = 0;
+  let ly = 0;
+  let pinchD = 0;
+  let lastTap = 0;
+  renderer.domElement.addEventListener('touchstart', (e) => {
+    if (!started || paused) return;
+    if (e.touches.length === 2) {
+      const a = e.touches[0];
+      const b = e.touches[1];
+      pinchD = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
+      lookId = null;
+      return;
+    }
+    if (e.touches.length === 1 && lookId === null) {
+      const t = e.changedTouches[0];
+      lookId = t.identifier;
+      lx = t.clientX;
+      ly = t.clientY;
+      const now = performance.now();
+      if (now - lastTap < 270) {
+        if (duel.active) duel.onClick();
+        else if (!fight.dead) fight.aimToggle = !fight.aimToggle;
+        lastTap = 0;
+      } else lastTap = now;
+    }
+  }, { passive: true });
+  renderer.domElement.addEventListener('touchmove', (e) => {
+    if (!started || paused) return;
+    if (e.touches.length === 2) {
+      const a = e.touches[0];
+      const b = e.touches[1];
+      const d = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
+      if (pinchD > 0) cam.zoom = THREE.MathUtils.clamp(cam.zoom - (d - pinchD) * 0.004, 0.55, 2.2);
+      pinchD = d;
+      return;
+    }
+    for (const t of e.changedTouches) {
+      if (t.identifier !== lookId) continue;
+      const dx = t.clientX - lx;
+      const dy = t.clientY - ly;
+      lx = t.clientX;
+      ly = t.clientY;
+      if (duel?.active) {
+        duel.onMouse(dx * 1.4, dy * 1.4);
+      } else {
+        const sens = cam.aimK > 0.5 ? 0.55 : 1;
+        cam.yaw -= dx * 0.0042 * sens;
+        cam.pitch = THREE.MathUtils.clamp(cam.pitch + dy * 0.0034 * sens, -0.5, 1.25);
+        cam.lastMouse = performance.now();
+      }
+    }
+  }, { passive: true });
+  const endLook = (e) => {
+    if (e.touches.length < 2) pinchD = 0;
+    for (const t of e.changedTouches) if (t.identifier === lookId) lookId = null;
+  };
+  renderer.domElement.addEventListener('touchend', endLook);
+  renderer.domElement.addEventListener('touchcancel', endLook);
+
+  $('tShoot')?.addEventListener('touchstart', (e) => {
+    e.preventDefault();
+    if (!started || paused || fight.dead) return;
+    if (duel.active) duel.onClick();
+    else if (combat.steadyOn) combat.mark(allTargets());
+    else shoot();
+  }, { passive: false });
+  $('tAim')?.addEventListener('click', () => { if (started && !fight.dead) fight.aimToggle = !fight.aimToggle; });
+  $('tReload')?.addEventListener('click', () => combat?.reload());
+  $('tUse')?.addEventListener('click', () => interactAction());
+  $('tWhistle')?.addEventListener('click', () => whistle());
+  $('tMap')?.addEventListener('click', () => ui?.toggleMap());
+  $('tPace')?.addEventListener('click', () => { if (player.mounted) steed.cruise = steed.cruise >= 3 ? 1 : steed.cruise + 1; });
+  $('tGun')?.addEventListener('click', () => {
+    const order = state.owned.includes('w_sharps') ? ['revolver', 'rifle', 'shotgun', 'sharps'] : ['revolver', 'rifle', 'shotgun'];
+    selectWeapon(order[(order.indexOf(combat.weapon) + 1) % order.length]);
+  });
+  $('tSteady')?.addEventListener('touchstart', (e) => { e.preventDefault(); touchSteady = true; }, { passive: false });
+  $('tSteady')?.addEventListener('touchend', () => { touchSteady = false; });
+  $('tSteady')?.addEventListener('touchcancel', () => { touchSteady = false; });
+  $('dialogue')?.addEventListener('click', () => quests?.advanceDialogue());
+  $('posterAccept')?.addEventListener('click', () => missions?.interact(player.pos, steed.pos));
+  $('posterClose')?.addEventListener('click', () => missions?.closePoster());
+}
 
 // Let the loading text paint before the heavy world build.
 setTimeout(async () => {

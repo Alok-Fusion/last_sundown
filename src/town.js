@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
-import { heightAt, SETTLEMENTS, riverDist, RIVER_HALF } from './terrain.js';
+import { heightAt, SETTLEMENTS, riverDist, RIVER_HALF, FARMS } from './terrain.js';
 import { ROADS, BRIDGES, bridgeHeight } from './roads.js';
 import { GLSL_NOISE } from './noise.js';
 import { buildRider } from './characters.js';
@@ -218,6 +218,16 @@ export function createTown(scene, quality = 'high') {
       const wingD = D * 0.65;
       box(wallB, wingW, H * 0.85, wingD, L(W * 0.5 + wingW * 0.45, (H * 0.85) / 2, -D * 0.65));
       box('roof', wingW + 0.5, 0.16, wingD + 0.5, L(W * 0.5 + wingW * 0.45, H * 0.85 + 0.2, -D * 0.65, 0, 0.08));
+      const wPts = [
+        [W * 0.5 + wingW * 0.45 - wingW / 2, -D * 0.65 - wingD / 2],
+        [W * 0.5 + wingW * 0.45 + wingW / 2, -D * 0.65 - wingD / 2],
+        [W * 0.5 + wingW * 0.45 - wingW / 2, -D * 0.65 + wingD / 2],
+        [W * 0.5 + wingW * 0.45 + wingW / 2, -D * 0.65 + wingD / 2],
+      ].map(([lx, lz]) => new THREE.Vector3(lx, 0, lz).applyMatrix4(base));
+      colliders.push({
+        minX: Math.min(...wPts.map((p) => p.x)), maxX: Math.max(...wPts.map((p) => p.x)),
+        minZ: Math.min(...wPts.map((p) => p.z)), maxZ: Math.max(...wPts.map((p) => p.z)),
+      });
     }
 
     if (style === 'gable' || style === 'church') {
@@ -544,6 +554,11 @@ export function createTown(scene, quality = 'high') {
       for (const pz of [cz - 8, cz + 8]) box('trim', 20, 0.12, 0.08, M(cx, y + ry, pz));
       for (const px of [cx - 10, cx + 10]) box('trim', 0.08, 0.12, 16, M(px, y + ry, cz));
     }
+    // Corral fence colliders so player/horse cannot walk through rails.
+    colliders.push({ minX: cx - 10.1, maxX: cx + 10.1, minZ: cz - 8.2, maxZ: cz - 7.8 });
+    colliders.push({ minX: cx - 10.1, maxX: cx + 10.1, minZ: cz + 7.8, maxZ: cz + 8.2 });
+    colliders.push({ minX: cx - 10.2, maxX: cx - 9.8, minZ: cz - 8.1, maxZ: cz + 8.1 });
+    colliders.push({ minX: cx + 9.8, maxX: cx + 10.2, minZ: cz - 8.1, maxZ: cz + 8.1 });
   }
 
   // Barrels, troughs and hitching rails along the boardwalks.
@@ -553,14 +568,17 @@ export function createTown(scene, quality = 'high') {
     g.translate(bx, heightAt(bx, bz) + 0.45, bz);
     g.deleteAttribute('uv');
     barrel.push(g);
+    colliders.push({ minX: bx - 0.34, maxX: bx + 0.34, minZ: bz - 0.34, maxZ: bz + 0.34 });
   }
   for (const [hx, hz] of [[-5.5, -10], [5.5, -4], [-5.5, 12], [5.5, -60], [-5.5, 92], [5.5, 110]]) {
     const y = heightAt(hx, hz);
     box('trim', 0.14, 1.1, 0.14, M(hx, y + 0.55, hz - 1.3));
     box('trim', 0.14, 1.1, 0.14, M(hx, y + 0.55, hz + 1.3));
     box('trim', 0.1, 0.1, 2.8, M(hx, y + 1.05, hz));
+    colliders.push({ minX: hx - 0.18, maxX: hx + 0.18, minZ: hz - 1.4, maxZ: hz + 1.4 });
   }
   box('trim', 0.7, 0.55, 2.2, M(5.6, heightAt(5.6, -8) + 0.28, -8)); // water trough
+  colliders.push({ minX: 5.2, maxX: 6.0, minZ: -9.15, maxZ: -6.85 });
   parts.trim.push(...barrel);
 
   const mats = {
@@ -754,13 +772,20 @@ export function createTown(scene, quality = 'high') {
     { a: V3(mw.x - 6.5, mw.z - 26), b: V3(mw.x - 6.5, mw.z + 26) },
   ];
   for (let i = 0; i < 20; i++) {
+    const armed = i % 3 === 0;
     const r = buildRider({ ...looks[i % looks.length], seed: 100 + i });
+    if (armed) r.setWeapon(i % 2 === 0 ? 'revolver' : 'rifle');
     const lane = i < 10 ? lanes[i % 4] : lanes[4 + ((i - 10) % 6)];
     const t = Math.random();
     const p = lane.a.clone().lerp(lane.b, t);
     r.root.position.set(p.x, heightAt(p.x, p.z) + 0.22, p.z);
     group.add(r.root);
-    const f = { r, lane, t, target: Math.random(), wait: Math.random() * 4, yaw: 0, speed: 0, hp: 60, alive: true, isCivilian: true, flee: 0, deadT: 0, pos: r.root.position, state: 'walk' };
+    const f = {
+      r, lane, t, target: Math.random(), wait: Math.random() * 4, yaw: 0, speed: 0,
+      hp: armed ? 75 : 60, alive: true, isCivilian: true, armed, flee: 0, deadT: 0,
+      pos: r.root.position, state: 'walk', combatT: 0, fireTimer: 1.4 + Math.random() * 1.5,
+      muzzleWorld(out) { return this.r.muzzle.getWorldPosition(out); },
+    };
     f.hitSpheres = () => {
       const p = f.r.root.position;
       return [
@@ -773,7 +798,13 @@ export function createTown(scene, quality = 'high') {
     f.hit = (part, dmg) => {
       if (!f.alive) return false;
       f.hp -= dmg;
-      f.flee = 12;
+      if (f.armed) {
+        f.state = 'combat';
+        f.combatT = 22;
+        f.flee = 0;
+      } else {
+        f.flee = 12;
+      }
       if (f.hp <= 0) {
         f.alive = false;
         f.state = 'dead';
@@ -782,6 +813,60 @@ export function createTown(scene, quality = 'high') {
       return false;
     };
     folk.push(f);
+  }
+
+  // Farm workers (daytime crop tending) who become armed night guards after dusk.
+  const farmLooks = [
+    { coat: 0x5c4732, shirt: 0xa89674, hat: 0xc2a86e, bandana: 0x6a2818, longCoat: false },
+    { coat: 0x3b352c, shirt: 0x7a8568, hat: 0x9c8656, bandana: 0x2c3e50, longCoat: false },
+  ];
+  for (let fi = 0; fi < FARMS.length; fi++) {
+    const fm = FARMS[fi];
+    for (let wi = 0; wi < 2; wi++) {
+      const r = buildRider({ ...farmLooks[(fi + wi) % farmLooks.length], seed: 400 + fi * 10 + wi });
+      r.setWeapon('rifle');
+      const dayLane = {
+        a: V3(fm.x - fm.w * 0.28, fm.z - fm.d * 0.1 + wi * 4),
+        b: V3(fm.x + fm.w * 0.32, fm.z - fm.d * 0.1 + wi * 4),
+      };
+      const nightLane = {
+        a: V3(fm.x - fm.w * 0.44, fm.z + fm.d * (wi === 0 ? 0.56 : -0.56)),
+        b: V3(fm.x + fm.w * 0.44, fm.z + fm.d * (wi === 0 ? 0.56 : -0.56)),
+      };
+      const t = Math.random();
+      const p = dayLane.a.clone().lerp(dayLane.b, t);
+      r.root.position.set(p.x, heightAt(p.x, p.z) + 0.02, p.z);
+      group.add(r.root);
+      const f = {
+        r, lane: dayLane, dayLane, nightLane, isFarmer: true, farm: fm,
+        t, target: Math.random(), wait: Math.random() * 3, yaw: 0, speed: 0,
+        hp: 80, alive: true, isCivilian: true, armed: true, flee: 0, deadT: 0,
+        pos: r.root.position, state: 'walk', combatT: 0, fireTimer: 1.3 + Math.random() * 1.4,
+        muzzleWorld(out) { return this.r.muzzle.getWorldPosition(out); },
+      };
+      f.hitSpheres = () => {
+        const p = f.r.root.position;
+        return [
+          { part: 'head', c: new THREE.Vector3(p.x, p.y + 1.74, p.z), r: 0.15 },
+          { part: 'body', c: new THREE.Vector3(p.x, p.y + 1.3, p.z), r: 0.27 },
+          { part: 'body', c: new THREE.Vector3(p.x, p.y + 0.96, p.z), r: 0.24 },
+          { part: 'legs', c: new THREE.Vector3(p.x, p.y + 0.5, p.z), r: 0.2 },
+        ];
+      };
+      f.hit = (part, dmg) => {
+        if (!f.alive) return false;
+        f.hp -= dmg;
+        f.state = 'combat';
+        f.combatT = 24;
+        if (f.hp <= 0) {
+          f.alive = false;
+          f.state = 'dead';
+          return true;
+        }
+        return false;
+      };
+      folk.push(f);
+    }
   }
 
   // ---- Travelling NPC Riders & Horse-Drawn Wagons along the dirt roads.
@@ -894,11 +979,33 @@ export function createTown(scene, quality = 'high') {
       }
       return null;
     },
-    // Gunfire nearby sends people running.
-    alarm(pos, radius = 60) {
-      for (const f of folk) if (f.alive && f.r.root.position.distanceTo(pos) < radius) f.flee = 10 + Math.random() * 6;
+    // Gunfire nearby sends unarmed folk running and provokes armed folk to shoot back.
+    alarm(pos, radius = 60, provokeArmed = true) {
+      for (const f of folk) {
+        if (!f.alive) continue;
+        const d = f.r.root.position.distanceTo(pos);
+        if (d < radius) {
+          if (provokeArmed && f.armed && d < 36) {
+            f.state = 'combat';
+            f.combatT = 20;
+            f.flee = 0;
+          } else if (f.state !== 'combat') {
+            f.flee = 10 + Math.random() * 6;
+          }
+        }
+      }
     },
-    update(dt, t, camPos, dusk = 0, storm = 0) {
+    threaten(pos, aiming, dusk = 0) {
+      for (const f of folk) {
+        if (!f.alive || !f.armed || f.state === 'combat') continue;
+        const d = f.r.root.position.distanceTo(pos);
+        if ((aiming && d < 14) || (f.isFarmer && dusk >= 0.55 && d < 11)) {
+          f.state = 'combat';
+          f.combatT = 18;
+        }
+      }
+    },
+    update(dt, t, camPos, dusk = 0, storm = 0, combatCtx = null) {
       mill.userData.rotor.rotation.z -= dt * 1.8 * (this.wind ?? 1);
       const glow = Math.max(dusk, storm * 0.45);
       const flicker = 1 + Math.sin(t * 7.3) * 0.035;
@@ -957,6 +1064,32 @@ export function createTown(scene, quality = 'high') {
             f.t = Math.random();
           }
           continue;
+        }
+        if (f.isFarmer) {
+          f.lane = dusk >= 0.55 ? f.nightLane : f.dayLane;
+        }
+        if (f.state === 'combat' && combatCtx?.player) {
+          f.combatT -= dt;
+          const dx = combatCtx.player.x - f.r.root.position.x;
+          const dz = combatCtx.player.z - f.r.root.position.z;
+          const dist = Math.hypot(dx, dz);
+          if (f.combatT <= 0 || dist > 55) {
+            f.state = 'walk';
+          } else {
+            const wantYaw = Math.atan2(dx, dz);
+            f.yaw += ((wantYaw - f.yaw + Math.PI * 3) % (Math.PI * 2) - Math.PI) * Math.min(1, dt * 6);
+            f.speed = 0;
+            f.fireTimer -= dt;
+            if (f.fireTimer <= 0 && dist < 42) {
+              f.fireTimer = 1.9 + Math.random() * 1.8;
+              combatCtx.shoot(f, dist);
+            }
+            if (!far) {
+              f.r.root.rotation.y = f.yaw;
+              f.r.animate(dt, 0, false, t, 0, 0, true, 0);
+            }
+            continue;
+          }
         }
         if (f.flee > 0) {
           f.flee -= dt;

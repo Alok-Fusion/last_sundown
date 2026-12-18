@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { mergeGeometries, mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js';
-import { heightAt, slopeAt, mesaMask, arroyoCenter, townDist, riverDist, RIVER_HALF, forestMask } from './terrain.js';
+import { heightAt, slopeAt, mesaMask, arroyoCenter, townDist, riverDist, RIVER_HALF, forestMask, FARMS } from './terrain.js';
 import { roadDist } from './roads.js';
 import { mulberry32, createNoise2D, GLSL_NOISE } from './noise.js';
 import { loadSet, meanVec, GLSL_TRIPLANAR, onSetUpdate } from './textures.js';
@@ -16,6 +16,7 @@ const _p = new THREE.Vector3();
 const _e = new THREE.Euler();
 const _up = new THREE.Vector3(0, 1, 0);
 export const windU = { uTime: { value: 0 }, uWind: { value: 1 } };
+let vegColliders = [];
 
 export const inTown = (x, z, pad = 0) => townDist(x, z) < 4 + pad;
 
@@ -133,7 +134,8 @@ function createGrass(count) {
     const x = Math.cos(ang) * rad;
     const z = Math.sin(ang) * rad;
     const patch = patchNoise(x * 0.03, z * 0.03) * 0.6 + patchNoise(x * 0.11, z * 0.11) * 0.4;
-    const lushHere = riverDist(x, z) < 40 || forestMask(x, z) > 0.3;
+    const nearFarm = FARMS.some((fm) => Math.abs(x - fm.x) < fm.w * 1.1 && Math.abs(z - fm.z) < fm.d * 1.1);
+    const lushHere = riverDist(x, z) < 44 || forestMask(x, z) > 0.3 || nearFarm;
     if (!lushHere && patch < -0.05 + rand() * 0.25) continue;
     if (!onValleyFloor(x, z, 0.45)) continue;
     if (Math.abs(x - arroyoCenter(z)) < 7) continue;
@@ -144,8 +146,8 @@ function createGrass(count) {
     mesh.setMatrixAt(placed, _m);
     const dry = rand();
     col.setRGB(0.66 + dry * 0.18, 0.55 + dry * 0.1, 0.3 + dry * 0.08);
-    const lush = Math.max(1 - Math.min(1, Math.max(0, (riverDist(x, z) - 12) / 30)), forestMask(x, z));
-    if (rand() < 0.18 + lush * 0.7) col.setRGB(0.36 + dry * 0.1, 0.42 + dry * 0.08, 0.2); // greener tufts
+    const lush = Math.max(1 - Math.min(1, Math.max(0, (riverDist(x, z) - 12) / 30)), forestMask(x, z), nearFarm ? 0.9 : 0);
+    if (rand() < 0.24 + lush * 0.72) col.setRGB(0.28 + dry * 0.1, 0.44 + dry * 0.1, 0.16); // greener tufts
     mesh.setColorAt(placed, col);
     placed++;
   }
@@ -279,6 +281,7 @@ function createRocks() {
       const sy = it.s * r(0.7, 1.2);
       _m.compose(_p.set(it.x, y - sy * 0.38 - it.s * slopeAt(it.x, it.z) * 0.5, it.z), _q, _s.set(it.s, sy, it.s * r(0.8, 1.2)));
       mesh.setMatrixAt(i, _m);
+      if (it.s >= 0.85) vegColliders.push({ x: it.x, z: it.z, r: it.s * 0.85 });
     });
     mesh.castShadow = true;
     mesh.receiveShadow = true;
@@ -544,6 +547,7 @@ function createDeadTrees() {
       _q.setFromAxisAngle(_up, rand() * 6.283);
       _m.compose(_p.set(x, heightAt(x, z), z), _q, _s.set(s, s, s));
       mesh.setMatrixAt(i, _m);
+      vegColliders.push({ x, z, r: 0.35 * s });
     });
     mesh.castShadow = true;
     mesh.receiveShadow = true;
@@ -817,6 +821,7 @@ function createForest(quality) {
     if (f < 0.15 || rand() > f) continue;
     if (riverDist(x, z) < RIVER_HALF + 4 || slopeAt(x, z) > 0.45 || roadDist(x, z) < 7 || inTown(x, z, 10)) continue;
     pines.push([x, z, r(0.65, 1.3)]);
+    vegColliders.push({ x, z, r: 0.48 });
   }
   // Cottonwoods line the river.
   const maxCottons = hi ? 700 : low ? 280 : 450;
@@ -826,6 +831,7 @@ function createForest(quality) {
     const x = arroyoCenter(z) + side * (RIVER_HALF + 4 + Math.pow(rand(), 1.6) * 34);
     if (inTown(x, z, 10) || mesaMask(x, z) > 0.05 || slopeAt(x, z) > 0.5 || roadDist(x, z) < 7) continue;
     cottons.push([x, z, r(0.7, 1.25)]);
+    vegColliders.push({ x, z, r: 0.55 });
   }
   const group = new THREE.Group();
   const leafMats = { pine: treeMaterial(pineTex()), cotton: treeMaterial(leafTex()) };
@@ -976,7 +982,120 @@ function chunkGroup(group, cell, maxDist, minDist = 0) {
   return out;
 }
 
+function createFarms(quality) {
+  const group = new THREE.Group();
+  const low = quality === 'low';
+  const woodParts = [];
+  const roofParts = [];
+  const soilParts = [];
+  const cropTransforms = [];
+
+  for (const fm of FARMS) {
+    const hw = fm.w * 0.5;
+    const hd = fm.d * 0.5;
+    // Perimeter split-rail fence (leave south-center 4.5m gate open).
+    for (let x = -hw; x <= hw; x += 2.6) {
+      for (const sz of [-hd, hd]) {
+        if (sz === hd && Math.abs(x) < 2.2) continue;
+        const px = fm.x + x;
+        const pz = fm.z + sz;
+        const py = heightAt(px, pz);
+        woodParts.push(new THREE.BoxGeometry(0.14, 1.15, 0.14).translate(px, py + 0.55, pz));
+        if (x + 2.6 <= hw && !(sz === hd && Math.abs(x + 1.3) < 2.2)) {
+          const py2 = heightAt(px + 1.3, pz);
+          woodParts.push(new THREE.BoxGeometry(2.6, 0.09, 0.07).translate(px + 1.3, py2 + 0.48, pz));
+          woodParts.push(new THREE.BoxGeometry(2.6, 0.09, 0.07).translate(px + 1.3, py2 + 0.92, pz));
+        }
+      }
+    }
+    for (let z = -hd + 2.6; z < hd; z += 2.6) {
+      for (const sx of [-hw, hw]) {
+        const px = fm.x + sx;
+        const pz = fm.z + z;
+        const py = heightAt(px, pz);
+        woodParts.push(new THREE.BoxGeometry(0.14, 1.15, 0.14).translate(px, py + 0.55, pz));
+        const py2 = heightAt(px, pz + 1.3);
+        woodParts.push(new THREE.BoxGeometry(0.07, 0.09, 2.6).translate(px, py2 + 0.48, pz + 1.3));
+        woodParts.push(new THREE.BoxGeometry(0.07, 0.09, 2.6).translate(px, py2 + 0.92, pz + 1.3));
+      }
+    }
+    // Fence colliders (leave gate gap on +Z side).
+    for (const [cx, cz, r] of [
+      ...Array.from({ length: Math.ceil(fm.w / 2.2) }, (_, i) => [fm.x - hw + i * 2.2, fm.z - hd, 0.55]),
+      ...Array.from({ length: Math.ceil(fm.w / 2.2) }, (_, i) => [fm.x - hw + i * 2.2, fm.z + hd, 0.55]).filter(([x]) => Math.abs(x - fm.x) >= 2.1),
+      ...Array.from({ length: Math.ceil(fm.d / 2.2) }, (_, i) => [fm.x - hw, fm.z - hd + i * 2.2, 0.55]),
+      ...Array.from({ length: Math.ceil(fm.d / 2.2) }, (_, i) => [fm.x + hw, fm.z - hd + i * 2.2, 0.55]),
+    ]) vegColliders.push({ x: cx, z: cz, r });
+
+    // Small wooden farm barn/shed on the north-west corner.
+    const bx = fm.x - hw + 3.2;
+    const bz = fm.z - hd + 3.0;
+    const by = heightAt(bx, bz);
+    woodParts.push(new THREE.BoxGeometry(4.4, 2.9, 3.6).translate(bx, by + 1.45, bz));
+    roofParts.push(new THREE.BoxGeometry(4.9, 0.22, 4.1).rotateZ(0.18).translate(bx, by + 3.05, bz));
+    vegColliders.push({ x: bx, z: bz, r: 2.5 });
+
+    // Tilled soil rows and crop stalks inside the plot.
+    const step = low ? 2.2 : 1.5;
+    for (let rz = -hd + 6.5; rz <= hd - 2.8; rz += 2.2) {
+      const sy = heightAt(fm.x + 1.5, fm.z + rz);
+      soilParts.push(new THREE.BoxGeometry(fm.w - 6.5, 0.14, 0.85).translate(fm.x + 1.5, sy + 0.05, fm.z + rz));
+      for (let rx = -hw + 5.2; rx <= hw - 2.4; rx += step) {
+        const px = fm.x + rx + (rand() - 0.5) * 0.25;
+        const pz = fm.z + rz + (rand() - 0.5) * 0.2;
+        cropTransforms.push({ x: px, y: heightAt(px, pz), z: pz, s: r(0.75, 1.25), rot: rand() * 6.28 });
+      }
+    }
+  }
+
+  const woodMat = new THREE.MeshStandardMaterial({ color: 0x6b533b, roughness: 0.92 });
+  const roofMat = new THREE.MeshStandardMaterial({ color: 0x48382c, roughness: 0.9 });
+  const soilMat = new THREE.MeshStandardMaterial({ color: 0x3b2c1e, roughness: 0.98 });
+  if (woodParts.length) {
+    const m = new THREE.Mesh(mergeGeometries(woodParts), woodMat);
+    m.castShadow = !low; m.receiveShadow = true; group.add(m);
+  }
+  if (roofParts.length) {
+    const m = new THREE.Mesh(mergeGeometries(roofParts), roofMat);
+    m.castShadow = !low; m.receiveShadow = true; group.add(m);
+  }
+  if (soilParts.length) {
+    const m = new THREE.Mesh(mergeGeometries(soilParts), soilMat);
+    m.receiveShadow = true; group.add(m);
+  }
+  if (cropTransforms.length) {
+    const stalk = mergeGeometries([
+      new THREE.CylinderGeometry(0.03, 0.05, 1.25, 5).translate(0, 0.62, 0),
+      new THREE.ConeGeometry(0.14, 0.45, 5).translate(0, 1.22, 0),
+    ]);
+    const cropMat = new THREE.MeshStandardMaterial({ color: 0x6f8f34, roughness: 0.85 });
+    cropMat.onBeforeCompile = (shader) => {
+      Object.assign(shader.uniforms, windU);
+      shader.vertexShader = shader.vertexShader
+        .replace('#include <common>', `#include <common>\nuniform float uTime, uWind;`)
+        .replace('#include <project_vertex>', `vec4 wp = modelMatrix * instanceMatrix * vec4(transformed, 1.0);
+float h = max(0.0, position.y);
+wp.x += sin(uTime * 1.9 + wp.z * 0.4) * h * h * 0.035 * uWind;
+vec4 mvPosition = viewMatrix * wp;
+gl_Position = projectionMatrix * mvPosition;`);
+    };
+    const im = new THREE.InstancedMesh(stalk, cropMat, cropTransforms.length);
+    const col = new THREE.Color();
+    cropTransforms.forEach((c, i) => {
+      _q.setFromAxisAngle(_up, c.rot);
+      _m.compose(_p.set(c.x, c.y, c.z), _q, _s.set(c.s, c.s, c.s));
+      im.setMatrixAt(i, _m);
+      col.setRGB(0.38 + rand() * 0.18, 0.52 + rand() * 0.14, 0.15 + rand() * 0.08);
+      im.setColorAt(i, col);
+    });
+    im.receiveShadow = true;
+    group.add(im);
+  }
+  return group;
+}
+
 export function createVegetation(scene, quality = 'high') {
+  vegColliders = [];
   const hi = quality === 'high';
   const low = quality === 'low';
   const grass = createGrass(hi ? 42000 : low ? 12000 : 24000);
@@ -988,6 +1107,7 @@ export function createVegetation(scene, quality = 'high') {
   scene.add(chunkGroup(low ? noShadow(createCacti()) : createCacti(), low ? 320 : 260, hi ? 900 : low ? 360 : 650));
   scene.add(chunkGroup(low ? noShadow(createDeadTrees()) : createDeadTrees(), low ? 320 : 260, hi ? 900 : low ? 360 : 650));
   scene.add(createForest(quality));
+  scene.add(createFarms(quality));
   // Vegetation never moves: skip its per-frame matrix updates.
   for (const c of scene.children) {
     if (c.isGroup && !c.userData.dynamic) {
@@ -1000,6 +1120,7 @@ export function createVegetation(scene, quality = 'high') {
   scene.add(dust.mesh);
 
   return {
+    colliders: vegColliders,
     update(time, riderPos, horsePos, camPos, sunDir, sunColor) {
       for (const c of chunks) {
         const dx = c.userData.cx - camPos.x;

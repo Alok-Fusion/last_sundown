@@ -236,6 +236,12 @@ export class Audio {
       this.play('hoofSoft', vol * 0.45, 0.72);
       return;
     }
+    if (surf === 'wood') {
+      const heavy = vol > 0.7;
+      this.play(heavy ? 'hoofHeavy' : 'hoofSoft', vol * 0.85, 0.95);
+      this.play('creak', vol * 0.35, 1.15, 0.005);
+      return;
+    }
     if (surf === 'grass') {
       const ok = this.play('hoofSoft', vol * 0.72, 0.82);
       this.play('grassStep', vol * 0.48, 0.9, 0.01);
@@ -287,6 +293,11 @@ export class Audio {
       this.splash(vol * 0.7);
       return;
     }
+    if (surf === 'wood') {
+      this.play('step', vol * 1.35, 0.78);
+      this.play('creak', vol * 0.22, 1.25, 0.01);
+      return;
+    }
     if (surf === 'grass' && this.play('grassStep', vol * 1.5)) return;
     if (surf === 'rock' && this.play('step', vol * 1.5, 1.16)) return;
     if (surf === 'dirt' && this.play('step', vol * 1.6)) return;
@@ -330,38 +341,65 @@ export class Audio {
     return conv;
   }
 
-  // A revolver shot. distance in metres (0 = the player's own gun).
+  // A firearm shot. distance in metres (0 = the player's own gun).
   gunshot(distance = 0, kind = 'revolver') {
     if (!this.ctx) return;
     const ctx = this.ctx;
-    const now = ctx.currentTime + Math.min(0.25, distance / 343);
-    const near = Math.max(0.08, 1 - distance / 120);
+    const now = ctx.currentTime + Math.min(0.28, distance / 343);
+    const near = Math.max(0.06, 1 - distance / 135);
     const verb = this.reverb();
+    const isShotgun = kind === 'shotgun';
+    const isSharps = kind === 'sharps';
+    const isRifle = kind === 'rifle' || isSharps;
     // Crack.
     const n = ctx.createBufferSource();
     n.buffer = this.whiteBuf;
-    const hp = ctx.createBiquadFilter();
-    hp.type = 'lowpass';
-    hp.frequency.value = (distance > 20 ? 2200 : 7000) * (kind === 'shotgun' ? 0.6 : 1);
+    const lp = ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.value = (distance > 25 ? 2100 : 6800) * (isShotgun ? 0.58 : isSharps ? 0.85 : 1);
     const ng = ctx.createGain();
-    ng.gain.setValueAtTime((kind === 'rifle' ? 1.1 : 0.9) * near, now);
-    ng.gain.exponentialRampToValueAtTime(0.001, now + (kind === 'shotgun' ? 0.22 : kind === 'rifle' ? 0.16 : 0.12));
-    n.connect(hp).connect(ng);
+    const crackVol = isSharps ? 1.25 : isRifle ? 1.05 : isShotgun ? 1.15 : 0.9;
+    const crackDec = isShotgun ? 0.24 : isSharps ? 0.21 : isRifle ? 0.16 : 0.12;
+    ng.gain.setValueAtTime(crackVol * near, now);
+    ng.gain.exponentialRampToValueAtTime(0.001, now + crackDec);
+    n.connect(lp).connect(ng);
     ng.connect(this.master);
     ng.connect(verb);
-    n.start(now, Math.random() * 0.5, 0.15);
+    n.start(now, Math.random() * 0.4, 0.32);
     // Body thump.
     const o = ctx.createOscillator();
-    o.frequency.setValueAtTime(kind === 'shotgun' ? 110 : kind === 'rifle' ? 190 : 160, now);
-    o.frequency.exponentialRampToValueAtTime(kind === 'shotgun' ? 30 : 40, now + (kind === 'shotgun' ? 0.26 : 0.16));
+    o.type = isSharps ? 'triangle' : 'sine';
+    o.frequency.setValueAtTime(isShotgun ? 105 : isSharps ? 145 : isRifle ? 195 : 165, now);
+    o.frequency.exponentialRampToValueAtTime(isShotgun ? 28 : isSharps ? 26 : 40, now + (isShotgun || isSharps ? 0.28 : 0.16));
     const og = ctx.createGain();
-    og.gain.setValueAtTime((kind === 'shotgun' ? 1.2 : 0.8) * near, now);
-    og.gain.exponentialRampToValueAtTime(0.001, now + 0.2);
+    og.gain.setValueAtTime((isShotgun || isSharps ? 1.25 : 0.85) * near, now);
+    og.gain.exponentialRampToValueAtTime(0.001, now + (isShotgun || isSharps ? 0.29 : 0.2));
     o.connect(og);
     og.connect(this.master);
     og.connect(verb);
     o.start(now);
-    o.stop(now + 0.22);
+    o.stop(now + 0.32);
+  }
+
+  dryFire() {
+    if (!this.ctx) return;
+    const ctx = this.ctx;
+    const now = ctx.currentTime;
+    const o = ctx.createOscillator();
+    o.type = 'square';
+    o.frequency.setValueAtTime(1600, now);
+    o.frequency.exponentialRampToValueAtTime(520, now + 0.035);
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.14, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.045);
+    o.connect(g).connect(this.master);
+    o.start(now);
+    o.stop(now + 0.05);
+  }
+
+  impact(vol = 0.35) {
+    if (!this.ctx) return;
+    this.play('hoofSoft', vol, 1.45);
   }
 
   whizz() {

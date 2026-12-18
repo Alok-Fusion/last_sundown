@@ -5,6 +5,8 @@ import { heightAt, slopeAt, townDist } from './terrain.js';
 const $ = (id) => document.getElementById(id);
 const _away = new THREE.Vector3();
 const LAWMAN = { coat: 0x2c2a2e, shirt: 0xb8b0a0, hat: 0x6a5a40, bandana: 0x23345a, longCoat: false };
+export const LAW_RADAR_RADIUS = 110;
+export const LAW_EVADE_TIME = 18;
 
 // Crime, wanted stars, deputies who hunt you, paying off and bribery.
 export class Law {
@@ -170,20 +172,22 @@ export class Law {
         continue;
       }
       l.update(dt, t, ctx);
-      if (l.alive && d < 120) seen = true;
+      if (l.alive && d < LAW_RADAR_RADIUS) seen = true;
       if (l.alive && (!best || d < best.d)) best = { npc: l, d };
     }
     this.nearest = best;
-    // Out of sight long enough and far away: the chase is called off.
+    this.inRadar = seen;
+    // Out of radar range long enough: the chase is called off.
     if (this.stars > 0) {
       this.unseen = seen ? 0 : this.unseen + dt;
-      if (this.unseen > 25) {
+      if (this.unseen >= LAW_EVADE_TIME) {
         this.stars = 0;
+        this.unseen = 0;
         for (const l of this.lawmen) {
           if (l.station) l.state = 'idle';
           else l.leaving = true;
         }
-        this.toast(`You lost the law. <b>$${this.bounty}</b> still on your head (Dustwater HQ).`);
+        this.toast(`You escaped the law radar! <b>$${this.bounty}</b> remains on record (Dustwater HQ).`);
         this.onChange();
       }
     }
@@ -209,7 +213,17 @@ export class Law {
       el.style.display = 'block';
       const stars = '★'.repeat(this.stars) + '☆'.repeat(3 - this.stars);
       const near = best && best.d < 25;
-      el.innerHTML = `<div class="stars">${stars}</div><div>$${this.bounty} regional bounty (Dustwater HQ)</div><div class="dim">${near ? `<kbd>B</kbd> bribe the deputy ($${this.bribeCost()}) · ` : ''}pay at any Sheriff/Marshal</div>`;
+      let statusLine = '';
+      if (this.stars > 0) {
+        if (this.inRadar) {
+          const distM = best ? Math.round(best.d) : 0;
+          statusLine = `<div style="color:#ff9e7a">PURSUED · Leave ${LAW_RADAR_RADIUS}m law radar (${distM}m)</div>`;
+        } else {
+          const left = Math.max(1, Math.ceil(LAW_EVADE_TIME - this.unseen));
+          statusLine = `<div style="color:#a8e6a0">EVADING · Law leaving in ${left}s</div>`;
+        }
+      }
+      el.innerHTML = `<div class="stars">${stars}</div>${statusLine}<div>$${this.bounty} regional bounty (Dustwater HQ)</div><div class="dim">${near ? `<kbd>B</kbd> bribe the deputy ($${this.bribeCost()}) · ` : ''}pay at any Sheriff/Marshal</div>`;
     } else el.style.display = 'none';
   }
 }

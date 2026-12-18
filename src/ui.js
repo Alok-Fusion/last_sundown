@@ -185,10 +185,20 @@ export class UI {
       g.restore();
       label(qm.label, x, y - 12 * devicePixelRatio, '#6a4a10');
     }
-    // Deputies.
-    for (const l of this.g.law().lawmen) {
+    // Deputies & law radar.
+    const law = this.g.law();
+    for (const l of law.lawmen) {
       if (!l.alive || l.leaving) continue;
       const [x, y] = P(l.pos);
+      if (law.stars > 0 && (!l.station || l.state === 'combat')) {
+        g.fillStyle = 'rgba(180,35,20,0.09)';
+        g.strokeStyle = 'rgba(180,35,20,0.4)';
+        g.lineWidth = 1.5 * devicePixelRatio;
+        g.beginPath();
+        g.arc(x, y, (110 / SPAN) * RES * s, 0, 7);
+        g.fill();
+        g.stroke();
+      }
       g.fillStyle = '#b02010';
       g.beginPath();
       g.arc(x, y, 3.5 * devicePixelRatio, 0, 7);

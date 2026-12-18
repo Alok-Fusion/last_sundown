@@ -6,6 +6,12 @@ import { roadDist } from './roads.js';
 export const WORLD_SIZE = 2000;
 const SEGMENTS = { high: 640, med: 360, low: 256 };
 
+export const FARMS = [
+  { name: 'Riverbend Farm', x: -64, z: -38, w: 28, d: 24 },
+  { name: 'Halvorsen Ranch', x: 86, z: 162, w: 30, d: 26 },
+  { name: 'Meadow Creek Farm', x: -95, z: 118, w: 26, d: 22 },
+];
+
 const n1 = createNoise2D(7);
 const n2 = createNoise2D(19);
 const n3 = createNoise2D(43);
@@ -288,11 +294,13 @@ export function createTerrain(quality = 'high') {
           #endif
         }
 
-        // Riverbanks turn green; forests get a floor of needles and grass.
+        // Riverbanks and valley pastures turn lush green; forests get a floor of needles and grass.
         float bank = smoothstep(0.0, 0.7, vBio.x) * (1.0 - rockMask);
+        float pasture = smoothstep(0.55, 0.78, lsFbm(xz * 0.012 + 4.2)) * (1.0 - rockMask) * (1.0 - smoothstep(0.18, 0.35, slope));
+        float greenMix = clamp(max(bank * 0.92, pasture * 0.65), 0.0, 1.0);
         float forest = vBio.y * (1.0 - rockMask);
-        vec3 meadow = mix(vec3(0.36, 0.38, 0.2), vec3(0.46, 0.44, 0.24), lsFbm(xz * 0.08));
-        ground = mix(ground, meadow * (0.85 + 0.25 * fine), bank * 0.85);
+        vec3 meadow = mix(vec3(0.26, 0.39, 0.15), vec3(0.38, 0.44, 0.2), lsFbm(xz * 0.08));
+        ground = mix(ground, meadow * (0.85 + 0.25 * fine), greenMix * 0.88);
         vec3 needles = mix(vec3(0.3, 0.22, 0.14), vec3(0.32, 0.34, 0.18), smoothstep(0.4, 0.7, lsFbm(xz * 0.15)));
         ground = mix(ground, needles * (0.85 + 0.3 * fine), forest * 0.9);
         float roadM = vBio.z * (1.0 - rockMask);
