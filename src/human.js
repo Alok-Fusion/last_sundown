@@ -802,26 +802,40 @@ export function buildHuman(opts = {}) {
         applyAim(aim, aimPitch, recoil, reloading);
         return;
       }
-      const run = THREE.MathUtils.clamp((speed - 1.8) / 3, 0, 1);
+      const run = THREE.MathUtils.clamp((speed - 1.8) / 3.0, 0, 1);
       const prevFloor = Math.floor(phase);
-      phase += dt * (speed > 0.05 ? 1.6 + speed * 0.9 : 0);
+      phase += dt * (speed > 0.05 ? 1.35 + speed * 0.78 : 0);
       const stepped = !mounted && speed > 0.25 && Math.floor(phase) !== prevFloor;
-      const amp = Math.min(speed / 1.5, 1) * (0.5 + run * 0.35);
-      const sn = Math.sin(phase * Math.PI);
-      const cs = Math.cos(phase * Math.PI);
+      const moveK = THREE.MathUtils.clamp(speed / 1.4, 0, 1);
+      const amp = moveK * (0.46 + run * 0.42);
+      const pRad = phase * Math.PI;
+      const sn = Math.sin(pRad);
+      const cs = Math.cos(pRad);
       for (const [k, s] of [['L', 1], ['R', -1]]) {
-        const sw = k === 'L' ? sn : -sn;
-        const lift = Math.max(0, k === 'L' ? cs : -cs);
-        legs[k].hip.rotation.set(-sw * amp, 0, s * 0.02);
-        legs[k].knee.rotation.set(lift * amp * (1.25 + run) + 0.04, 0, 0);
-        legs[k].foot.rotation.set(-lift * amp * 0.4 + sw * amp * 0.25, 0, 0);
-        arms[k].sh.rotation.set(sw * amp * 0.75 + breathe, 0, s * 0.07);
-        arms[k].elbow.rotation.set(-0.18 - run * 0.95 - Math.max(0, -sw) * amp * 0.3, 0, 0);
+        const legPh = k === 'L' ? pRad : pRad + Math.PI;
+        const sw = Math.sin(legPh);
+        // Knee bends sharply during push-off & mid-swing, extends before heel strike, softens on weight acceptance.
+        const swingBend = Math.pow(Math.max(0, Math.sin(legPh - 0.85)), 1.25) * (0.95 + run * 0.95);
+        const stanceBend = Math.max(0, Math.sin(legPh + 0.55)) * (0.14 + run * 0.16);
+        const kneeAngle = (swingBend + stanceBend) * moveK + 0.06;
+        const ankleAngle = (Math.sin(legPh - 0.5) * 0.22 - swingBend * 0.28) * moveK;
+
+        legs[k].hip.rotation.set(-sw * amp - run * 0.1, s * 0.03, s * 0.03);
+        legs[k].knee.rotation.set(kneeAngle, 0, 0);
+        legs[k].foot.rotation.set(ankleAngle, 0, 0);
+
+        // Relaxed natural arm swing with elbow bend and subtle shoulder twist.
+        const armSw = Math.sin(legPh + Math.PI) * amp * (0.68 + run * 0.28);
+        arms[k].sh.rotation.set(armSw + breathe, -armSw * 0.12 * s, s * (0.08 + run * 0.06));
+        arms[k].elbow.rotation.set(-0.28 - run * 0.85 - Math.max(0, -armSw) * 0.45 * moveK, 0, -s * 0.06);
       }
-      B.hips.position.set(restHips.x, restHips.y + Math.abs(cs) * amp * 0.045 - amp * 0.025, restHips.z);
-      B.hips.rotation.set(-run * 0.12, sn * amp * 0.12, 0);
-      B.spine.rotation.set(-run * 0.08, -sn * amp * 0.16, 0);
-      B.head.rotation.y = sn * amp * 0.05;
+      // Natural pelvis bounce, lateral weight shift, hip drop, and counter-rotating spine.
+      const bounce = (Math.abs(cs) - 0.45) * moveK * (0.035 + run * 0.055);
+      B.hips.position.set(restHips.x + sn * moveK * 0.024, restHips.y + bounce, restHips.z);
+      B.hips.rotation.set(run * 0.08, sn * moveK * (0.09 + run * 0.06), -sn * moveK * 0.045);
+      B.spine.rotation.set(run * 0.18 + moveK * 0.04, -sn * moveK * (0.12 + run * 0.08), sn * moveK * 0.035);
+      B.chest.rotation.set(breathe + run * 0.06, -sn * moveK * 0.05, 0);
+      B.head.rotation.set(-run * 0.16, sn * moveK * 0.06, 0);
       applyAim(aim, aimPitch, recoil, reloading);
       return { stepped, phase };
     },

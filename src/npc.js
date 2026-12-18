@@ -55,7 +55,7 @@ export class Outlaw {
   }
 
   alert() {
-    if (this.state === 'idle') {
+    if (this.state === 'idle' || this.state === 'raid') {
       this.state = this.isTarget ? 'holdout' : 'combat';
       this.sitting = false;
       this.fireTimer = 1.6 + Math.random() * 1.6; // a beat to react before they shoot
@@ -137,6 +137,43 @@ export class Outlaw {
         this.pos.y = heightAt(this.pos.x, this.pos.z);
       }
       this.r.animate(dt, this.speed, false, t, 0, 0, false);
+      this.root.position.copy(this.pos);
+      this.root.rotation.set(0, this.yaw, 0);
+      return;
+    }
+
+    if (this.state === 'raid') {
+      const target = this.raidTarget || this.home;
+      const rdx = target.x - this.pos.x;
+      const rdz = target.z - this.pos.z;
+      const rdist = Math.hypot(rdx, rdz);
+      if (rdist > 3.2) {
+        const wantYaw = Math.atan2(rdx, rdz);
+        this.yaw += wrap(wantYaw - this.yaw) * Math.min(1, dt * 5);
+        this.speed = THREE.MathUtils.damp(this.speed, 4.1, 6, dt);
+        const nx = this.pos.x + Math.sin(this.yaw) * this.speed * dt;
+        const nz = this.pos.z + Math.cos(this.yaw) * this.speed * dt;
+        if (slopeAt(nx, nz) < 0.75) {
+          this.pos.x = nx;
+          this.pos.z = nz;
+        }
+        this.pos.y = heightAt(this.pos.x, this.pos.z);
+      } else {
+        this.speed = THREE.MathUtils.damp(this.speed, 0, 6, dt);
+        this.yaw += Math.sin(t * 1.2 + this.home.x) * dt * 1.1;
+        this.patrolWait -= dt;
+        if (this.patrolWait <= 0 && this.raidSpots?.length) {
+          const pick = this.raidSpots[Math.floor(Math.random() * this.raidSpots.length)];
+          this.raidTarget = pick;
+          this.patrolWait = 4 + Math.random() * 5;
+        }
+      }
+      this.fireTimer -= dt;
+      if (this.fireTimer <= 0) {
+        this.fireTimer = 2.6 + Math.random() * 3.0;
+        ctx.raidShoot?.(this, dist);
+      }
+      this.r.animate(dt, this.speed, false, t, 0, 0, true, 0.35);
       this.root.position.copy(this.pos);
       this.root.rotation.set(0, this.yaw, 0);
       return;

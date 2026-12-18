@@ -430,6 +430,66 @@ const isTouch = 'ontouchstart' in window || navigator.maxTouchPoints > 0;
 if (isTouch) document.body.classList.add('touch');
 const joy = { id: null, cx: 0, cy: 0, x: 0, y: 0, sprint: false };
 let touchSteady = false;
+let touchSprint = false;
+
+function showBtn(id, on, label = null) {
+  const el = $(id);
+  if (!el) return;
+  el.style.display = on ? 'flex' : 'none';
+  if (on && label !== null && el.textContent !== label) el.textContent = label;
+}
+
+function updateTouchHud(aiming, me, t) {
+  const ns = law.nearestStation(me);
+  const canPay = law.bounty > 0 && ns && ns.dist < 4.2;
+  const nearSh = !player.mounted && nearShop(player.pos);
+  const hasPrompt = !!(quests.prompt(me) || missions.prompt(me));
+  const nearHorse = !player.mounted && !steed.dead && player.pos.distanceTo(steed.pos) < 3.2;
+
+  let useLabel = null;
+  if (player.mounted) useLabel = 'Dismount';
+  else if (hasPrompt) useLabel = 'Use';
+  else if (canPay) useLabel = `Pay $${law.bounty}`;
+  else if (nearSh) useLabel = 'Shop';
+  else if (nearHorse) useLabel = 'Mount';
+
+  const blockedUi = fight.dead || duel.active || posterOpen() || shop.open || ui.open || !!quests.dialogue;
+  showBtn('tUse', !blockedUi && !!useLabel, useLabel);
+  showBtn('tWhistle', !blockedUi && !player.mounted && (player.pos.distanceTo(steed.pos) > 4 || steed.dead), 'Whistle');
+  showBtn('tPace', !blockedUi && player.mounted, ['Stand', 'Walk', 'Trot', 'Canter'][steed.cruise] || 'Pace');
+  const movingOnFoot = !player.mounted && !aiming && (Math.hypot(joy.x, joy.y) > 0.15 || player.speed > 0.3);
+  showBtn('tSpur', !blockedUi && (player.mounted || movingOnFoot), player.mounted ? 'Gallop' : 'Sprint');
+  $('tSpur')?.classList.toggle('active', touchSprint);
+
+  const hostileNear = hostileTargets().some((n) => n.pos && n.pos.distanceTo(me) < 42);
+  const showFire = !fight.dead && (aiming || duel.active || combat.steadyOn || hostileNear || t - fight.lastShot < 4);
+  showBtn('tShoot', showFire, duel.active ? 'DRAW' : 'Fire');
+  showBtn('tReload', !blockedUi && combat.ammo < combat.maxAmmo && combat.reloadT <= 0, 'Reload');
+  showBtn('tSteady', !blockedUi && aiming && combat.steady > 0.08, 'Steady');
+  showBtn('tBribe', !blockedUi && (law.stars > 0 || law.bounty > 0) && law.nearest && law.nearest.d < 25, 'Bribe');
+  showBtn('tAim', !fight.dead && !duel.active, 'Aim');
+  const gunNames = { revolver: 'Revolver', rifle: 'Rifle', shotgun: 'Shotgun', sharps: 'Sharps' };
+  showBtn('tGun', !blockedUi, gunNames[combat.weapon] || 'Gun');
+
+  $('tAim')?.classList.toggle('active', aiming);
+  $('tSteady')?.classList.toggle('active', combat.steadyOn);
+}
+
+function onTouchTap(id, fn) {
+  const el = $(id);
+  if (!el) return;
+  let touched = false;
+  el.addEventListener('touchend', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    touched = true;
+    fn();
+  }, { passive: false });
+  el.addEventListener('click', (e) => {
+    if (touched) { touched = false; return; }
+    fn();
+  });
+}
 
 function interactAction() {
   const at = player.mounted ? steed.pos : player.pos;
@@ -1005,6 +1065,7 @@ function shoot() {
   // Gunfire carries: nearby camps wake up, townsfolk scatter.
   const me = player.mounted ? steed.pos : player.pos;
   for (const n of [...missions.npcs, ...quests.hostiles]) if (n.pos.distanceTo(me) < 120) n.alert();
+  if (raiders.length && raidCenter && me.distanceTo(raidCenter) < 52) raidInterfered = true;
   town.alarm(me);
   wildlife.gunshot(me);
 }
@@ -1033,13 +1094,73 @@ function enemyShoot(npc, dist) {
 let raiders = [];
 let raidTimer = 55;
 let raidCenter = null;
+let raidTownName = '';
 let raidAwayT = 0;
+let raidDuration = 0;
+let raidInterfered = false;
+let raidFires = [];
+let raidDebris = [];
 
 function clearRaid() {
   for (const r of raiders) r.remove();
   raiders = [];
+  for (const f of raidFires) {
+    scene.remove(f.light);
+    scene.remove(f.flame);
+    f.flame.material.dispose();
+  }
+  raidFires = [];
+  for (const d of raidDebris) {
+    scene.remove(d);
+    d.geometry.dispose();
+    d.material.dispose();
+  }
+  raidDebris = [];
   raidCenter = null;
+  raidTownName = '';
   raidAwayT = 0;
+  raidDuration = 0;
+  raidInterfered = false;
+}
+
+function spawnRaidFire(x, y, z) {
+  const light = new THREE.PointLight(0xff6b1a, 2.6, 20);
+  light.position.set(x, y + 2.6, z);
+  scene.add(light);
+  const flame = new THREE.Sprite(new THREE.SpriteMaterial({
+    map: combat.flashMat.map,
+    color: 0xff7b24,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    transparent: true,
+    opacity: 0.9,
+  }));
+  flame.position.set(x, y + 2.2, z);
+  flame.scale.set(2.4, 3.2, 1);
+  scene.add(flame);
+  raidFires.push({ light, flame, x, y, z, acc: 0 });
+}
+
+function spawnRaidDebris(x, z) {
+  const mat = new THREE.MeshStandardMaterial({ color: 0x3b2a1c, roughness: 0.95 });
+  for (let i = 0; i < 6; i++) {
+    const dx = x + (Math.random() - 0.5) * 16;
+    const dz = z + (Math.random() - 0.5) * 16;
+    const plank = new THREE.Mesh(new THREE.BoxGeometry(0.9 + Math.random() * 0.7, 0.14, 0.28), mat.clone());
+    plank.position.set(dx, heightAt(dx, dz) + 0.09, dz);
+    plank.rotation.set((Math.random() - 0.5) * 0.3, Math.random() * Math.PI, (Math.random() - 0.5) * 0.25);
+    scene.add(plank);
+    raidDebris.push(plank);
+  }
+}
+
+function raidShoot(npc, dist) {
+  const muzzle = npc.muzzleWorld(new THREE.Vector3());
+  audio.gunshot(dist, 'revolver');
+  combat.muzzleFlash(muzzle, 0.55);
+  const airTarget = muzzle.clone().add(new THREE.Vector3((Math.random() - 0.5) * 4, 6 + Math.random() * 5, (Math.random() - 0.5) * 4));
+  combat.tracer(muzzle, airTarget);
+  if (Math.random() < 0.35 && hoofDust) hoofDust.emit(npc.pos.x, npc.pos.y + 0.3, npc.pos.z, 0, 0, 0.6);
 }
 
 function updateRaids(dt, t, me, npcCtx) {
@@ -1056,28 +1177,70 @@ function updateRaids(dt, t, me, npcCtx) {
         if (d < bestD) { bestD = d; best = tw; }
       }
       if (bestD < 140) {
+        raidCenter = new THREE.Vector3(best.x, 0, best.z);
+        raidTownName = best.name;
+        raidInterfered = false;
+        raidDuration = 0;
+        raidAwayT = 0;
+
+        // Pick building fronts near this town to burn and vandalize.
+        const spots = [];
+        for (const f of Object.values(town.fronts || {})) {
+          if (Math.hypot(f.x - best.x, f.z - best.z) < 65) spots.push(f.clone());
+        }
+        if (!spots.length) spots.push(new THREE.Vector3(best.x - 6, heightAt(best.x - 6, best.z), best.z + 5), new THREE.Vector3(best.x + 6, heightAt(best.x + 6, best.z), best.z - 5));
+        for (let fi = 0; fi < Math.min(2, spots.length); fi++) {
+          const sp = spots[fi];
+          spawnRaidFire(sp.x, sp.y, sp.z);
+        }
+        spawnRaidDebris(best.x, best.z);
+
         const count = 3 + (Math.random() < 0.4 ? 1 : 0);
         const angBase = Math.random() * Math.PI * 2;
         for (let i = 0; i < count; i++) {
           const a = angBase + (i - 1) * 0.25;
-          const r = 42 + Math.random() * 14;
+          const r = 36 + Math.random() * 12;
           const rx = best.x + Math.cos(a) * r;
           const rz = best.z + Math.sin(a) * r;
           const o = new Outlaw(scene, rx, rz, { look: i });
-          o.state = 'combat';
+          o.state = 'raid';
+          o.raidSpots = spots;
+          o.raidTarget = spots[i % spots.length];
           o.hp = 90;
           o.isRaider = true;
-          o.fireTimer = 1.8 + Math.random() * 1.5;
+          o.fireTimer = 1.0 + Math.random() * 1.4;
           raiders.push(o);
         }
-        raidCenter = new THREE.Vector3(best.x, 0, best.z);
-        raidAwayT = 0;
         town.alarm(raidCenter, 75, false);
-        missions.toast(`<b>BANDIT RAID!</b> Outlaws are attacking ${best.name}!`, 4500);
+        missions.toast(`<b>GANG RAID!</b> Bandits are burning & tearing up ${best.name}! (Stay clear or intervene)`, 5000);
         audio.sting?.();
       }
     }
     return;
+  }
+
+  // Animate burning house flames & rising smoke.
+  for (const f of raidFires) {
+    const fl = 0.8 + 0.35 * Math.sin(t * 14 + f.x) * Math.cos(t * 9.3 + f.z);
+    f.light.intensity = 2.4 * fl;
+    f.flame.scale.set(2.1 * fl, 3.0 * fl, 1);
+    f.acc += dt * 7;
+    while (f.acc > 1) {
+      f.acc -= 1;
+      hoofDust?.emit(f.x + (Math.random() - 0.5) * 1.4, f.y + 2.8, f.z + (Math.random() - 0.5) * 1.4, (Math.random() - 0.5) * 0.4, (Math.random() - 0.5) * 0.4, 1.35);
+    }
+  }
+
+  // Check if player interfered (shot/hit a raider, aimed close, or charged in with a weapon).
+  const aiming = isAiming();
+  for (const r of raiders) {
+    if (!r.alive) continue;
+    if (r.state === 'combat' || r.hp < 90) raidInterfered = true;
+    const d = r.pos.distanceTo(me);
+    if ((aiming && d < 24) || (d < 7.5 && (aiming || t - fight.lastShot < 2.5))) raidInterfered = true;
+  }
+  if (raidInterfered) {
+    for (const r of raiders) if (r.alive && r.state === 'raid') r.state = 'combat';
   }
 
   let aliveCount = 0;
@@ -1090,7 +1253,14 @@ function updateRaids(dt, t, me, npcCtx) {
     missions.money += 60;
     missions.updateMoney();
     saveGame();
-    missions.toast('<b>RAID REPELLED!</b> The town rewards you <b>$60</b>.', 4200);
+    missions.toast('<b>RAID REPELLED!</b> You saved the town and earned <b>$60</b>.', 4200);
+    return;
+  }
+  raidDuration += dt;
+  if (!raidInterfered && raidDuration > 45) {
+    const name = raidTownName || 'town';
+    clearRaid();
+    missions.toast(`The gangsters looted ${name} and rode off.`, 3800);
     return;
   }
   if (raidCenter && Math.hypot(me.x - raidCenter.x, me.z - raidCenter.z) > 165) {
@@ -1176,7 +1346,7 @@ function updatePlayerOnFoot(dt, aiming) {
   const side = frozen ? 0 : THREE.MathUtils.clamp(((keys.has('KeyD') ? 1 : 0) - (keys.has('KeyA') ? 1 : 0)) + joy.x, -1, 1);
   _v.set(0, 0, 0).addScaledVector(_f, fwd).addScaledVector(_r, side);
   const moving = _v.lengthSq() > 0.02 && !fight.dead;
-  const run = (keys.has('ShiftLeft') || keys.has('ShiftRight') || joy.sprint) && !aiming;
+  const run = (keys.has('ShiftLeft') || keys.has('ShiftRight') || joy.sprint || touchSprint) && !aiming;
   const targetSpeed = moving ? (run ? 5.2 : aiming ? 1.5 : 1.75) : 0;
 
   let tvx = 0;
@@ -1240,7 +1410,7 @@ function updateHorse(dt) {
   let braking = false;
   if (player.mounted && !fight.dead) {
     // W rides at the cruise gait; holding Shift spurs into a gallop until the horse is winded.
-    const shift = keys.has('ShiftLeft') || keys.has('ShiftRight') || joy.sprint;
+    const shift = keys.has('ShiftLeft') || keys.has('ShiftRight') || joy.sprint || touchSprint;
     const w = keys.has('KeyW') || shift || joy.y < -0.2;
     steed.level = w ? (shift && !steed.winded ? 4 : steed.cruise) : 0;
     if (steed.level === 4 && Math.abs(steed.speed) > GAIT_SPEEDS.canter * 0.85) {
@@ -1608,6 +1778,7 @@ function tick(fixedDt) {
     player: me,
     playerHeadY: me.y + (player.mounted ? 2.3 : 1.5),
     shoot: enemyShoot,
+    raidShoot,
     sunColor: env.sun.color,
     mountedFast: player.mounted && Math.abs(steed.speed) > 6,
     camPos: camera.position,
@@ -1653,12 +1824,7 @@ function tick(fixedDt) {
   }
   document.body.classList.toggle('hud-idle', started && idleTime > 6 && !paused);
   document.body.classList.toggle('playing', started && !paused && !fight.dead && !shop.open && !ui.open && !posterOpen() && !quests.dialogue);
-  if (isTouch) {
-    $('tAim')?.classList.toggle('active', aiming);
-    $('tSteady')?.classList.toggle('active', combat.steadyOn);
-    const tp = $('tPace');
-    if (tp) tp.style.display = player.mounted ? 'flex' : 'none';
-  }
+  if (isTouch) updateTouchHud(aiming, me, t);
   town.update(dt, t, camera.position, env.dusk, weather.cur.storm, npcCtx);
   wildlife.update(dt, t, me, camera.position, curSpeed);
   river2.update(t, weather.cur.rain);
@@ -1913,18 +2079,25 @@ if (isTouch) {
     else if (combat.steadyOn) combat.mark(allTargets());
     else shoot();
   }, { passive: false });
-  $('tAim')?.addEventListener('click', () => { if (started && !fight.dead) fight.aimToggle = !fight.aimToggle; });
-  $('tReload')?.addEventListener('click', () => combat?.reload());
-  $('tUse')?.addEventListener('click', () => interactAction());
-  $('tWhistle')?.addEventListener('click', () => whistle());
-  $('tMap')?.addEventListener('click', () => ui?.toggleMap());
-  $('tPace')?.addEventListener('click', () => { if (player.mounted) steed.cruise = steed.cruise >= 3 ? 1 : steed.cruise + 1; });
-  $('tGun')?.addEventListener('click', () => {
+  onTouchTap('tAim', () => { if (started && !fight.dead) fight.aimToggle = !fight.aimToggle; });
+  onTouchTap('tReload', () => combat?.reload());
+  onTouchTap('tUse', () => interactAction());
+  onTouchTap('tWhistle', () => whistle());
+  onTouchTap('tMap', () => ui?.toggleMap());
+  onTouchTap('tBribe', () => {
+    const msg = law.bribe(missions, player.mounted ? steed.pos : player.pos);
+    if (msg) missions.toast(msg);
+  });
+  onTouchTap('tPace', () => { if (player.mounted) steed.cruise = steed.cruise >= 3 ? 1 : steed.cruise + 1; });
+  onTouchTap('tGun', () => {
     const order = state.owned.includes('w_sharps') ? ['revolver', 'rifle', 'shotgun', 'sharps'] : ['revolver', 'rifle', 'shotgun'];
     selectWeapon(order[(order.indexOf(combat.weapon) + 1) % order.length]);
   });
+  $('tSpur')?.addEventListener('touchstart', (e) => { e.preventDefault(); touchSprint = true; }, { passive: false });
+  $('tSpur')?.addEventListener('touchend', (e) => { e.preventDefault(); touchSprint = false; }, { passive: false });
+  $('tSpur')?.addEventListener('touchcancel', () => { touchSprint = false; });
   $('tSteady')?.addEventListener('touchstart', (e) => { e.preventDefault(); touchSteady = true; }, { passive: false });
-  $('tSteady')?.addEventListener('touchend', () => { touchSteady = false; });
+  $('tSteady')?.addEventListener('touchend', (e) => { e.preventDefault(); touchSteady = false; }, { passive: false });
   $('tSteady')?.addEventListener('touchcancel', () => { touchSteady = false; });
   $('dialogue')?.addEventListener('click', () => quests?.advanceDialogue());
   $('posterAccept')?.addEventListener('click', () => missions?.interact(player.pos, steed.pos));

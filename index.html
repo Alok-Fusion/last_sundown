@@ -188,10 +188,11 @@
       body.touch #overlay .keys { display: none; }
       #joy { position: fixed; left: 22px; bottom: 86px; width: 118px; height: 118px; border-radius: 50%; border: 1.5px solid rgba(246,215,154,0.38); background: rgba(20,12,6,0.35); pointer-events: auto; touch-action: none; }
       #joyKnob { position: absolute; left: 50%; top: 50%; width: 46px; height: 46px; margin: -23px 0 0 -23px; border-radius: 50%; background: rgba(246,215,154,0.55); border: 1.5px solid #f6d79a; pointer-events: none; }
-      #touchBtns { position: fixed; right: 18px; bottom: 72px; display: grid; grid-template-columns: repeat(3, 52px); gap: 8px; pointer-events: auto; touch-action: none; }
-      .tbtn { width: 52px; height: 52px; border-radius: 50%; border: 1.5px solid rgba(246,215,154,0.5); background: rgba(20,12,6,0.52); color: #f6d79a; font: 11px Georgia, serif; letter-spacing: 0.06em; text-transform: uppercase; display: flex; align-items: center; justify-content: center; text-align: center; pointer-events: auto; touch-action: none; }
-      .tbtn.active { background: rgba(246,215,154,0.32); border-color: #fff; }
-      #tShoot { width: 62px; height: 62px; grid-column: 3; grid-row: 2; justify-self: center; align-self: center; background: rgba(180,50,35,0.58); border-color: #f6d79a; font-weight: bold; }
+      #touchBtns { position: fixed; right: 16px; bottom: 70px; display: flex; flex-wrap: wrap-reverse; justify-content: flex-end; align-items: center; max-width: 200px; gap: 8px; pointer-events: none; touch-action: none; }
+      .tbtn { min-width: 52px; height: 52px; padding: 0 8px; border-radius: 26px; border: 1.5px solid rgba(246,215,154,0.52); background: rgba(20,12,6,0.56); color: #f6d79a; font: 11px Georgia, serif; letter-spacing: 0.05em; text-transform: uppercase; display: flex; align-items: center; justify-content: center; text-align: center; pointer-events: auto; touch-action: none; }
+      .tbtn.active { background: rgba(246,215,154,0.34); border-color: #fff; }
+      #tShoot { width: 62px; height: 62px; border-radius: 50%; background: rgba(180,50,35,0.62); border-color: #f6d79a; font-weight: bold; }
+      #tUse { background: rgba(185,130,45,0.62); border-color: #ffe2a8; color: #fff; font-weight: bold; }
       #poster .pbtns { display: none; gap: 10px; justify-content: center; margin-top: 12px; }
       body.touch #poster .pbtns { display: flex; }
       #poster .pbtn { font-family: inherit; padding: 8px 16px; border: 1px solid #2a1e12; background: rgba(42,30,18,0.12); color: #2a1e12; font-size: 14px; cursor: pointer; }
@@ -283,14 +284,16 @@
       <div id="joy"><div id="joyKnob"></div></div>
       <div id="touchBtns">
         <button type="button" class="tbtn" id="tMap">Map</button>
-        <button type="button" class="tbtn" id="tWhistle">Horse</button>
         <button type="button" class="tbtn" id="tGun">Gun</button>
-        <button type="button" class="tbtn" id="tReload">Reload</button>
-        <button type="button" class="tbtn" id="tAim">Aim</button>
-        <button type="button" class="tbtn" id="tShoot">Fire</button>
+        <button type="button" class="tbtn" id="tWhistle" style="display:none">Whistle</button>
+        <button type="button" class="tbtn" id="tBribe" style="display:none">Bribe</button>
         <button type="button" class="tbtn" id="tPace" style="display:none">Pace</button>
-        <button type="button" class="tbtn" id="tSteady">Steady</button>
-        <button type="button" class="tbtn" id="tUse">Use</button>
+        <button type="button" class="tbtn" id="tSpur" style="display:none">Run</button>
+        <button type="button" class="tbtn" id="tReload" style="display:none">Reload</button>
+        <button type="button" class="tbtn" id="tSteady" style="display:none">Steady</button>
+        <button type="button" class="tbtn" id="tAim">Aim</button>
+        <button type="button" class="tbtn" id="tUse" style="display:none">Mount</button>
+        <button type="button" class="tbtn" id="tShoot" style="display:none">Fire</button>
       </div>
     </div>
     <div id="dialogue"></div>
