@@ -13,21 +13,52 @@ export class Law {
     this.town = town;
     this.audio = audio;
     this.stars = 0; // 0-3: how hard the law is chasing right now
-    this.bounty = 0; // $ on your head in Dustwater (stays until paid)
+    this.bounty = 0; // $ on your head (regional, controlled by Dustwater HQ)
     this.lawmen = [];
+    this.stationGuards = [];
     this.unseen = 0;
     this.spawnT = 0;
     this.onChange = () => {};
     this.toast = () => {};
+    // Station a marshal/deputy at each town's police station, coordinated by Dustwater HQ.
+    for (const st of this.town.stations || []) {
+      const o = new Outlaw(this.scene, st.pos.x, st.pos.z, { palette: LAWMAN });
+      o.isLaw = true;
+      o.station = st;
+      o.hp = 95;
+      this.stationGuards.push(o);
+      this.lawmen.push(o);
+    }
   }
 
-  crime(kind) {
+  nearestStation(pos) {
+    let best = null;
+    let bestD = Infinity;
+    for (const st of this.town.stations || []) {
+      const d = st.pos.distanceTo(pos);
+      if (d < bestD) {
+        bestD = d;
+        best = st;
+      }
+    }
+    return best ? { station: best, dist: bestD } : null;
+  }
+
+  crime(kind, atPos = null) {
     const add = { shot: [1, 25], kill: [2, 75], lawman: [2, 120] }[kind] || [1, 10];
     const before = this.stars;
     this.stars = Math.min(3, this.stars + add[0]);
     this.bounty += add[1];
     this.unseen = 0;
-    if (before === 0) this.toast(`<b>WANTED</b> · $${this.bounty} on your head`);
+    const ns = atPos ? this.nearestStation(atPos) : null;
+    const where = ns && ns.dist < 140 && !ns.station.hq ? ` (${ns.station.town} wired Dustwater HQ)` : '';
+    if (before === 0) this.toast(`<b>WANTED</b> · $${this.bounty} on your head${where}`);
+    // Alert local station guards if nearby.
+    for (const g of this.stationGuards) {
+      if (g.alive && (!atPos || g.pos.distanceTo(atPos) < 120)) {
+        g.state = 'combat';
+      }
+    }
     this.onChange();
   }
 
@@ -70,7 +101,10 @@ export class Law {
     this.stars = 0;
     this.bounty = 0;
     this.unseen = 0;
-    for (const l of this.lawmen) l.leaving = true;
+    for (const l of this.lawmen) {
+      if (l.station) l.state = 'idle';
+      else l.leaving = true;
+    }
   }
 
   spawnLawman(near) {
@@ -93,17 +127,20 @@ export class Law {
 
   update(dt, t, ctx) {
     const me = ctx.player;
-    // Coming back to town with a price on your head gets you recognised.
+    // Coming back to any town with a price on your head gets you recognised by the local police.
     if (this.stars === 0 && this.bounty > 0 && townDist(me.x, me.z) < 5 && !this.recognised) {
       this.recognised = true;
       this.stars = 1;
-      this.toast('A deputy recognises you. <kbd>B</kbd> bribe him, or pay at the Sheriff.');
+      const ns = this.nearestStation(me);
+      const label = ns ? ns.station.label : 'a deputy';
+      this.toast(`${label} recognises you! <kbd>B</kbd> bribe, or pay at any Marshal/Sheriff.`);
+      for (const g of this.stationGuards) if (g.alive && g.pos.distanceTo(me) < 90) g.state = 'combat';
     }
     if (townDist(me.x, me.z) > 40) this.recognised = false;
 
-    // Keep enough deputies on your tail.
+    // Keep enough deputies on your tail (Dustwater HQ dispatches reinforcements).
     const want = this.stars * 2;
-    const active = this.lawmen.filter((l) => l.alive && !l.leaving);
+    const active = this.lawmen.filter((l) => l.alive && !l.leaving && !l.station);
     this.spawnT -= dt;
     if (active.length < want && this.spawnT <= 0) {
       this.spawnLawman(me);
@@ -126,6 +163,12 @@ export class Law {
         l.root.rotation.set(0, Math.atan2(_away.x, _away.z), 0);
         continue;
       }
+      if (l.station && this.stars === 0 && l.state === 'combat') l.state = 'idle';
+      if (l.station && l.state === 'idle') {
+        l.r.animate(dt, 0, false, t + l.pos.x);
+        l.root.position.copy(l.pos);
+        continue;
+      }
       l.update(dt, t, ctx);
       if (l.alive && d < 120) seen = true;
       if (l.alive && (!best || d < best.d)) best = { npc: l, d };
@@ -136,14 +179,26 @@ export class Law {
       this.unseen = seen ? 0 : this.unseen + dt;
       if (this.unseen > 25) {
         this.stars = 0;
-        for (const l of this.lawmen) l.leaving = true;
-        this.toast(`You lost the law. <b>$${this.bounty}</b> still on your head in Dustwater.`);
+        for (const l of this.lawmen) {
+          if (l.station) l.state = 'idle';
+          else l.leaving = true;
+        }
+        this.toast(`You lost the law. <b>$${this.bounty}</b> still on your head (Dustwater HQ).`);
         this.onChange();
       }
     }
-    // Clean up.
+    // Clean up (station guards respawn at their station after a while).
     this.lawmen = this.lawmen.filter((l) => {
-      const gone = (l.leaving && l.leaveT > 8) || (!l.alive && l.deadT > 40);
+      if (l.station && !l.alive && l.deadT > 60) {
+        l.alive = true;
+        l.hp = 95;
+        l.state = 'idle';
+        l.deadT = 0;
+        l.pos.copy(l.station.pos);
+        l.root.rotation.set(0, 0, 0);
+        return true;
+      }
+      const gone = (!l.station && l.leaving && l.leaveT > 8) || (!l.station && !l.alive && l.deadT > 40);
       if (gone) l.remove();
       return !gone;
     });
@@ -154,7 +209,7 @@ export class Law {
       el.style.display = 'block';
       const stars = '★'.repeat(this.stars) + '☆'.repeat(3 - this.stars);
       const near = best && best.d < 25;
-      el.innerHTML = `<div class="stars">${stars}</div><div>$${this.bounty} bounty on your head</div><div class="dim">${near ? `<kbd>B</kbd> bribe the deputy ($${this.bribeCost()}) · ` : ''}pay off at the Sheriff</div>`;
+      el.innerHTML = `<div class="stars">${stars}</div><div>$${this.bounty} regional bounty (Dustwater HQ)</div><div class="dim">${near ? `<kbd>B</kbd> bribe the deputy ($${this.bribeCost()}) · ` : ''}pay at any Sheriff/Marshal</div>`;
     } else el.style.display = 'none';
   }
 }

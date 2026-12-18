@@ -1,9 +1,10 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { heightAt, SETTLEMENTS, riverDist, RIVER_HALF } from './terrain.js';
-import { ROADS, BRIDGES } from './roads.js';
+import { ROADS, BRIDGES, bridgeHeight } from './roads.js';
 import { GLSL_NOISE } from './noise.js';
 import { buildRider } from './characters.js';
+import { buildSculptedHorse } from './horse.js';
 
 // Dustwater: a one-street frontier town. Geometry is merged per material so the
 // whole town costs a handful of draw calls.
@@ -175,26 +176,35 @@ export function createTown(scene, quality = 'high') {
   const fronts = {};
   const faces = {};
   const signs = [];
+  const stations = [];
   const box = (bucket, w, h, d, m) => {
     const g = new THREE.BoxGeometry(w, h, d);
     g.applyMatrix4(m);
     g.deleteAttribute('uv');
     parts[bucket].push(g);
   };
-  const M = (x, y, z, ry = 0, rx = 0) =>
-    new THREE.Matrix4().compose(new THREE.Vector3(x, y, z), new THREE.Quaternion().setFromEuler(new THREE.Euler(rx, ry, 0)), new THREE.Vector3(1, 1, 1));
+  const pushGeo = (bucket, g, m) => {
+    g.applyMatrix4(m);
+    g.deleteAttribute('uv');
+    parts[bucket].push(g);
+  };
+  const M = (x, y, z, ry = 0, rx = 0, rz = 0) =>
+    new THREE.Matrix4().compose(new THREE.Vector3(x, y, z), new THREE.Quaternion().setFromEuler(new THREE.Euler(rx, ry, rz)), new THREE.Vector3(1, 1, 1));
 
   // Each building is laid out facing +Z in local space, then rotated to face the street.
-  function building({ x, z, face, W, D, H, F = 2, name, two = false, paint = false }) {
+  // Styles: 'falsefront' (default), 'gable', 'hipped', 'lshape', 'church', 'adobe'.
+  function building({ x, z, face, W, D, H, F = 2, name, two = false, paint = false, style = 'falsefront', jail = false, porch = true }) {
     const wallB = paint ? 'paint' : 'wall';
     const base = new THREE.Matrix4().compose(
       new THREE.Vector3(x, heightAt(x, z), z),
       new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), face),
       new THREE.Vector3(1, 1, 1)
     );
-    const L = (lx, ly, lz, ry = 0, rx = 0) => base.clone().multiply(M(lx, ly, lz, ry, rx));
-    fronts[name] = new THREE.Vector3(0, 0, 2.3).applyMatrix4(base);
-    faces[name] = face;
+    const L = (lx, ly, lz, ry = 0, rx = 0, rz = 0) => base.clone().multiply(M(lx, ly, lz, ry, rx, rz));
+    if (name) {
+      fronts[name] = new THREE.Vector3(0, 0, 2.3).applyMatrix4(base);
+      faces[name] = face;
+    }
     // Footprint of the walls (porch stays walkable) for collision.
     const pts = [[-W / 2, -D], [W / 2, -D], [-W / 2, 0.2], [W / 2, 0.2]].map(([lx, lz]) => new THREE.Vector3(lx, 0, lz).applyMatrix4(base));
     colliders.push({
@@ -202,46 +212,99 @@ export function createTown(scene, quality = 'high') {
       minZ: Math.min(...pts.map((p) => p.z)), maxZ: Math.max(...pts.map((p) => p.z)),
     });
     box(wallB, W, H, D, L(0, H / 2, -D / 2));
-    box(wallB, W + 0.3, H + F, 0.2, L(0, (H + F) / 2, 0.08)); // false front
-    box('trim', W + 0.6, 0.18, 0.35, L(0, H + F, 0.1)); // cornice
-    box('roof', W + 0.4, 0.14, D + 0.4, L(0, H + 0.35, -D / 2, 0, 0.08)); // roof behind the front
-    // Porch.
-    box('trim', W, 0.22, 2.6, L(0, 0.11, 1.3));
-    box('roof', W + 0.2, 0.1, 2.9, L(0, 3.05, 1.4, 0, -0.12));
-    const posts = Math.max(2, Math.round(W / 3.5) + 1);
-    for (let i = 0; i < posts; i++) {
-      const px = -W / 2 + 0.2 + (i * (W - 0.4)) / (posts - 1);
-      box('trim', 0.16, 2.95, 0.16, L(px, 1.55, 2.6));
+
+    if (style === 'lshape') {
+      const wingW = W * 0.52;
+      const wingD = D * 0.65;
+      box(wallB, wingW, H * 0.85, wingD, L(W * 0.5 + wingW * 0.45, (H * 0.85) / 2, -D * 0.65));
+      box('roof', wingW + 0.5, 0.16, wingD + 0.5, L(W * 0.5 + wingW * 0.45, H * 0.85 + 0.2, -D * 0.65, 0, 0.08));
     }
-    box('trim', W, 0.08, 0.08, L(0, 0.95, 2.6)); // rail
+
+    if (style === 'gable' || style === 'church') {
+      // Pitched A-frame roof + chimney.
+      const roofH = style === 'church' ? 2.6 : 1.7;
+      const slopeLen = Math.hypot(W * 0.54, roofH);
+      const ang = Math.atan2(roofH, W * 0.5);
+      box('roof', slopeLen, 0.16, D + 0.6, L(-W * 0.27, H + roofH * 0.48, -D / 2, 0, 0, ang));
+      box('roof', slopeLen, 0.16, D + 0.6, L(W * 0.27, H + roofH * 0.48, -D / 2, 0, 0, -ang));
+      // Gable end triangles approximated cleanly with stepped pediment.
+      box(wallB, W * 0.72, roofH * 0.5, 0.24, L(0, H + roofH * 0.25, -0.05));
+      box(wallB, W * 0.36, roofH * 0.45, 0.24, L(0, H + roofH * 0.65, -0.05));
+      box('trim', 0.65, 1.8, 0.65, L(W * 0.28, H + roofH * 0.85, -D * 0.65)); // chimney
+      if (style === 'church') {
+        box(wallB, 2.0, 3.6, 2.0, L(0, H + roofH + 1.4, -1.6));
+        const spire = new THREE.ConeGeometry(1.45, 3.2, 4);
+        spire.rotateY(Math.PI / 4);
+        pushGeo('roof', spire, L(0, H + roofH + 4.8, -1.6));
+      }
+    } else if (style === 'hipped') {
+      const hip = new THREE.ConeGeometry(Math.max(W, D) * 0.76, 2.2, 4);
+      hip.rotateY(Math.PI / 4);
+      hip.scale(W / Math.max(W, D), 1, D / Math.max(W, D));
+      pushGeo('roof', hip, L(0, H + 1.05, -D / 2));
+    } else if (style === 'adobe') {
+      // Stepped adobe parapet & projecting vigas (roof beams).
+      box(wallB, W + 0.2, 0.7, 0.35, L(0, H + 0.35, -0.15));
+      box(wallB, W * 0.6, 0.55, 0.35, L(0, H + 0.95, -0.15));
+      box('roof', W - 0.3, 0.14, D - 0.3, L(0, H - 0.1, -D / 2));
+      for (let i = -2; i <= 2; i++) {
+        box('trim', 0.16, 0.16, 0.8, L(i * (W * 0.18), H - 0.35, 0.22));
+      }
+    } else {
+      box(wallB, W + 0.3, H + F, 0.2, L(0, (H + F) / 2, 0.08)); // false front
+      box('trim', W + 0.6, 0.18, 0.35, L(0, H + F, 0.1)); // cornice
+      box('roof', W + 0.4, 0.14, D + 0.4, L(0, H + 0.35, -D / 2, 0, 0.08));
+    }
+
+    if (porch) {
+      box('trim', W, 0.22, 2.6, L(0, 0.11, 1.3));
+      box('roof', W + 0.2, 0.1, 2.9, L(0, 3.05, 1.4, 0, -0.12));
+      const posts = Math.max(2, Math.round(W / 3.5) + 1);
+      for (let i = 0; i < posts; i++) {
+        const px = -W / 2 + 0.2 + (i * (W - 0.4)) / (posts - 1);
+        box('trim', 0.16, 2.95, 0.16, L(px, 1.55, 2.6));
+      }
+      box('trim', W, 0.08, 0.08, L(0, 0.95, 2.6)); // rail
+    }
     // Door and windows.
     box('dark', 1.3, 2.3, 0.1, L(0, 1.37, 0.2));
     for (const s of [-1, 1]) {
       box('glass', 1.1, 1.3, 0.08, L(s * W * 0.3, 1.6, 0.2));
       box('trim', 1.3, 0.1, 0.14, L(s * W * 0.3, 2.3, 0.22));
       box('trim', 1.3, 0.1, 0.14, L(s * W * 0.3, 0.9, 0.22));
+      if (jail) {
+        for (const bx of [-0.3, 0, 0.3]) box('dark', 0.05, 1.3, 0.12, L(s * W * 0.3 + bx, 1.6, 0.22));
+      }
       if (two) {
         box('glass', 1.0, 1.2, 0.08, L(s * W * 0.25, H - 1.3, 0.2));
         box('trim', 1.2, 0.1, 0.14, L(s * W * 0.25, H - 0.65, 0.22));
       }
     }
     if (two) box('trim', W, 0.12, 1.2, L(0, 3.4, 0.6)); // balcony
-    // Painted sign on the false front.
-    const sw = Math.min(W - 0.6, name.length * 0.55 + 1.2);
-    signs.push({ name, sw, matrix: L(0, H + F * 0.5, 0.2) });
+    if (name) {
+      const sw = Math.min(W - 0.6, name.length * 0.55 + 1.2);
+      const signY = style === 'falsefront' || style === 'lshape' ? H + F * 0.5 : H + 0.4;
+      signs.push({ name, sw, matrix: L(0, signY, 0.22) });
+    }
   }
 
   const E = Math.PI / 2; // west-side buildings turn to face +X, towards the street
   const W = -Math.PI / 2; // east-side buildings face -X
   // ---- Main Street, south to north (the original block sits around the Sheriff's office).
-  building({ x: -12, z: -38, face: E, W: 10, D: 12, H: 5.5, name: 'GENERAL STORE' });
-  building({ x: -12, z: -18, face: E, W: 13, D: 14, H: 7.2, F: 1.6, name: 'SALOON', two: true });
-  building({ x: -12, z: 2, face: E, W: 8, D: 10, H: 5, name: 'BANK' });
-  building({ x: -12, z: 20, face: E, W: 11, D: 12, H: 7.6, F: 1.4, name: 'HOTEL', two: true });
-  building({ x: 12, z: -34, face: W, W: 9, D: 10, H: 5, name: 'SHERIFF' });
-  building({ x: 12, z: -14, face: W, W: 13, D: 14, H: 5.6, name: 'LIVERY STABLE' });
-  building({ x: 12, z: 6, face: W, W: 7, D: 9, H: 4.6, name: 'UNDERTAKER' });
-  building({ x: 12, z: 24, face: W, W: 9, D: 11, H: 5, name: 'BLACKSMITH' });
+  building({ x: -12, z: -38, face: E, W: 10, D: 12, H: 5.5, name: 'GENERAL STORE', style: 'hipped' });
+  building({ x: -12, z: -18, face: E, W: 13, D: 14, H: 7.2, F: 1.6, name: 'SALOON', two: true, style: 'lshape' });
+  building({ x: -12, z: 2, face: E, W: 8, D: 10, H: 5, name: 'BANK', style: 'hipped', paint: true });
+  building({ x: -12, z: 20, face: E, W: 11, D: 12, H: 7.6, F: 1.4, name: 'HOTEL', two: true, style: 'lshape' });
+  building({ x: 12, z: -34, face: W, W: 9, D: 10, H: 5, name: 'SHERIFF', jail: true });
+  stations.push({ town: 'Dustwater', label: 'Dustwater Sheriff HQ', hq: true, pos: new THREE.Vector3(10, heightAt(10, -34), -34) });
+  building({ x: 12, z: -14, face: W, W: 13, D: 14, H: 5.6, name: 'LIVERY STABLE', style: 'gable' });
+  building({ x: 12, z: 6, face: W, W: 7, D: 9, H: 4.6, name: 'UNDERTAKER', style: 'gable' });
+  building({ x: 12, z: 24, face: W, W: 9, D: 11, H: 5, name: 'BLACKSMITH', style: 'gable' });
+  // Residential houses & church on the outskirts of Dustwater (non-boxy varied angles/styles).
+  building({ x: -34, z: -28, face: E + 0.15, W: 7.5, D: 8, H: 4.2, style: 'gable', paint: true });
+  building({ x: -38, z: 4, face: S - 0.12, W: 8, D: 9, H: 4.5, style: 'gable' });
+  building({ x: 35, z: -24, face: W - 0.18, W: 8, D: 8.5, H: 4.2, style: 'gable', paint: true });
+  building({ x: 38, z: 12, face: W + 0.1, W: 9, D: 13, H: 5.4, style: 'church', paint: true, name: 'CHAPEL' });
   const S = 0; // faces +Z
   const N = Math.PI; // faces -Z
   [
@@ -285,17 +348,20 @@ export function createTown(scene, quality = 'high') {
     box('dark', 0.02, 1.0, 1.6, M(7.5, y + 10.3, cz + 4.85));
   }
 
-  // ---- Copper Pass: a mining camp on one north-south street.
+  // ---- Copper Pass: a mining camp on one north-south street + Marshal station & cabins.
   {
     const st = SETTLEMENTS[0];
-    const names = [['MINERS SALOON', 12, 7, true], ['ASSAY & SUPPLY', 10, 5.4], ['COMPANY STORE', 11, 5.6], ['BUNKHOUSE', 13, 5, false]];
-    const names2 = [['SMELTER OFFICE', 9, 5.2], ['WELLS & CO', 9, 5.4], ['MINE CLAIMS', 8, 5], ['POWDER SHED', 7, 4.2]];
+    const names = [['MINERS SALOON', 12, 7, true, 'lshape'], ['ASSAY & SUPPLY', 10, 5.4, false, 'gable'], ['COMPANY STORE', 11, 5.6, false, 'falsefront'], ['BUNKHOUSE', 13, 5, false, 'gable']];
+    const names2 = [['MARSHAL', 9, 5.0, false, 'falsefront', true], ['SMELTER OFFICE', 9, 5.2, false, 'gable'], ['MINE CLAIMS', 8, 5, false, 'falsefront'], ['POWDER SHED', 7, 4.2, false, 'gable']];
     [-28, -10, 8, 26].forEach((dz, i) => {
-      const [n1, w1, h1, two] = names[i];
-      const [n2, w2, h2] = names2[i];
-      building({ x: st.x - 11, z: st.z + dz, face: E, W: w1, D: 10, H: h1, name: n1, two });
-      building({ x: st.x + 11, z: st.z + dz, face: W, W: w2, D: 9, H: h2, name: n2 });
+      const [n1, w1, h1, two, st1] = names[i];
+      const [n2, w2, h2, , st2, jail] = names2[i];
+      building({ x: st.x - 11, z: st.z + dz, face: E, W: w1, D: 10, H: h1, name: n1, two, style: st1 });
+      building({ x: st.x + 11, z: st.z + dz, face: W, W: w2, D: 9, H: h2, name: n2, style: st2, jail: !!jail });
     });
+    stations.push({ town: 'Copper Pass', label: 'Copper Pass Marshal', pos: new THREE.Vector3(st.x + 9, heightAt(st.x + 9, st.z - 28), st.z - 28) });
+    building({ x: st.x - 28, z: st.z + 12, face: E + 0.25, W: 7, D: 7.5, H: 4.0, style: 'gable' });
+    building({ x: st.x + 28, z: st.z - 6, face: W - 0.2, W: 7.5, D: 8, H: 4.1, style: 'gable', paint: true });
     // Mine entrance: timber frame into a dark hole, with ore carts on a short track.
     const mx = st.x;
     const mz = st.z - 52;
@@ -314,17 +380,20 @@ export function createTown(scene, quality = 'high') {
     colliders.push({ minX: mx - 2.4, maxX: mx + 2.4, minZ: mz - 1.2, maxZ: mz + 1.2 });
   }
 
-  // ---- Hollow Rock: a ranch town on one east-west street.
+  // ---- Hollow Rock: a ranch town on one east-west street + Marshal station & cottages.
   {
     const st = SETTLEMENTS[1];
-    const south = [['HOLLOW ROCK SALOON', 13, 7.2, true], ['RANCH SUPPLY', 11, 5.6], ['STAGE OFFICE', 9, 5.2], ['CATTLE BROKER', 10, 5.4], ['FARRIER', 9, 4.8]];
-    const north = [['HOLLOW ROCK HOTEL', 12, 7.4, true], ['GRAIN & FEED', 11, 5.2], ['DRY GOODS & NOTIONS', 12, 5.6], ['LIVERY', 12, 5.2], ['LAND & CATTLE CO', 10, 6]];
+    const south = [['HOLLOW ROCK SALOON', 13, 7.2, true, 'lshape'], ['RANCH SUPPLY', 11, 5.6, false, 'gable'], ['MARSHAL', 9, 5.2, false, 'falsefront', true], ['CATTLE BROKER', 10, 5.4, false, 'hipped'], ['FARRIER', 9, 4.8, false, 'gable']];
+    const north = [['HOLLOW ROCK HOTEL', 12, 7.4, true, 'hipped'], ['GRAIN & FEED', 11, 5.2, false, 'gable'], ['DRY GOODS & NOTIONS', 12, 5.6, false, 'falsefront'], ['LIVERY', 12, 5.2, false, 'gable'], ['LAND & CATTLE CO', 10, 6, false, 'falsefront']];
     [-36, -18, 0, 18, 36].forEach((dx, i) => {
-      const [n1, w1, h1, t1] = south[i];
-      const [n2, w2, h2, t2] = north[i];
-      building({ x: st.x + dx, z: st.z - 11, face: 0, W: w1, D: 10, H: h1, name: n1, two: t1 });
-      building({ x: st.x + dx, z: st.z + 11, face: Math.PI, W: w2, D: 10, H: h2, name: n2, two: t2 });
+      const [n1, w1, h1, t1, s1, j1] = south[i];
+      const [n2, w2, h2, t2, s2] = north[i];
+      building({ x: st.x + dx, z: st.z - 11, face: 0, W: w1, D: 10, H: h1, name: n1, two: t1, style: s1, jail: !!j1 });
+      building({ x: st.x + dx, z: st.z + 11, face: Math.PI, W: w2, D: 10, H: h2, name: n2, two: t2, style: s2 });
     });
+    stations.push({ town: 'Hollow Rock', label: 'Hollow Rock Marshal', pos: new THREE.Vector3(st.x, heightAt(st.x, st.z - 9), st.z - 9) });
+    building({ x: st.x - 16, z: st.z - 30, face: 0.15, W: 7.5, D: 8, H: 4.1, style: 'gable', paint: true });
+    building({ x: st.x + 22, z: st.z + 30, face: Math.PI - 0.15, W: 8, D: 8.5, H: 4.3, style: 'gable' });
     // Water tower at the east end.
     const wx = st.x + 58;
     const wz = st.z + 4;
@@ -339,6 +408,36 @@ export function createTown(scene, quality = 'high') {
     lid.deleteAttribute('uv');
     parts.roof.push(lid);
     colliders.push({ minX: wx - 2, maxX: wx + 2, minZ: wz - 2, maxZ: wz + 2 });
+  }
+
+  // ---- Redwood Crossing: timber & river trading town in the north-east.
+  {
+    const st = SETTLEMENTS[2];
+    const south = [['REDWOOD TAVERN', 12, 6.8, true, 'lshape'], ['TIMBER CO', 11, 5.4, false, 'gable'], ['MARSHAL', 9, 5.0, false, 'falsefront', true]];
+    const north = [['RIVER TRADING', 11, 5.6, false, 'hipped'], ['SAW & AXE', 10, 5.0, false, 'gable'], ['LODGE', 11, 6.4, true, 'gable']];
+    [-22, 0, 22].forEach((dx, i) => {
+      const [n1, w1, h1, t1, s1, j1] = south[i];
+      const [n2, w2, h2, t2, s2] = north[i];
+      building({ x: st.x + dx, z: st.z - 11, face: 0, W: w1, D: 10, H: h1, name: n1, two: t1, style: s1, jail: !!j1 });
+      building({ x: st.x + dx, z: st.z + 11, face: Math.PI, W: w2, D: 10, H: h2, name: n2, two: t2, style: s2, paint: i === 2 });
+    });
+    stations.push({ town: 'Redwood Crossing', label: 'Redwood Marshal', pos: new THREE.Vector3(st.x + 22, heightAt(st.x + 22, st.z - 9), st.z - 9) });
+    building({ x: st.x - 12, z: st.z + 28, face: Math.PI + 0.2, W: 7.5, D: 8, H: 4.1, style: 'gable' });
+  }
+
+  // ---- Mesa Wells: adobe canyon outpost in the south-west.
+  {
+    const st = SETTLEMENTS[3];
+    const west = [['ADOBE CANTINA', 12, 6.2, false, 'adobe'], ['TRADING POST', 10, 5.2, false, 'adobe'], ['WELLS STABLE', 11, 5.0, false, 'gable']];
+    const east = [['MARSHAL', 9, 5.0, false, 'adobe', true], ['MESA STORE', 10, 5.2, false, 'adobe'], ['CASA', 8.5, 4.4, false, 'adobe']];
+    [-20, 0, 20].forEach((dz, i) => {
+      const [n1, w1, h1, t1, s1] = west[i];
+      const [n2, w2, h2, t2, s2, j2] = east[i];
+      building({ x: st.x - 11, z: st.z + dz, face: E, W: w1, D: 10, H: h1, name: n1, two: t1, style: s1, paint: true });
+      building({ x: st.x + 11, z: st.z + dz, face: W, W: w2, D: 9.5, H: h2, name: n2, two: t2, style: s2, paint: true, jail: !!j2 });
+    });
+    stations.push({ town: 'Mesa Wells', label: 'Mesa Wells Marshal', pos: new THREE.Vector3(st.x + 9, heightAt(st.x + 9, st.z - 20), st.z - 20) });
+    building({ x: st.x - 27, z: st.z - 8, face: E - 0.15, W: 7.5, D: 8, H: 4.0, style: 'adobe', paint: true });
   }
 
   // ---- Bridges where roads cross rivers.
@@ -481,12 +580,14 @@ export function createTown(scene, quality = 'high') {
     group.add(mesh);
   }
 
-  // Instanced street & porch lanterns across Dustwater, Copper Pass, and Hollow Rock (2 draw calls total).
+  // Instanced street & porch lanterns across all 5 settlements (2 draw calls total).
   const lanternCoords = [
     [-6.6, -90], [6.6, -70], [-6.6, -42], [6.6, -18], [-6.6, 6], [6.6, 28], [-6.6, 72], [6.6, 98],
     [-42, 43.2], [-18, 56.8], [22, 43.2], [58, 56.8], [88, 43.2],
     [SETTLEMENTS[0].x - 6.0, SETTLEMENTS[0].z - 22], [SETTLEMENTS[0].x + 6.0, SETTLEMENTS[0].z + 8], [SETTLEMENTS[0].x - 6.0, SETTLEMENTS[0].z + 24],
     [SETTLEMENTS[1].x - 26, SETTLEMENTS[1].z - 5.2], [SETTLEMENTS[1].x + 4, SETTLEMENTS[1].z + 5.2], [SETTLEMENTS[1].x + 28, SETTLEMENTS[1].z - 5.2],
+    [SETTLEMENTS[2].x - 16, SETTLEMENTS[2].z - 5.2], [SETTLEMENTS[2].x + 16, SETTLEMENTS[2].z + 5.2],
+    [SETTLEMENTS[3].x - 6.0, SETTLEMENTS[3].z - 16], [SETTLEMENTS[3].x + 6.0, SETTLEMENTS[3].z + 14],
   ];
   const lanternMat = new THREE.MeshStandardMaterial({ color: 0xffe4b5, roughness: 0.2, emissive: 0xff9e3d, emissiveIntensity: 0.2 });
   const postGeo = mergeGeometries([
@@ -635,9 +736,11 @@ export function createTown(scene, quality = 'high') {
     { coat: 0x5e4a36, shirt: 0x6a7a5a, hat: 0x8a7a5a, bandana: 0x2a2a4a, longCoat: false },
     { coat: 0x2a2420, shirt: 0xb0a080, hat: 0x5a4a3a, bandana: 0x6a1a1a },
   ];
-  // Walkways: Main Street boardwalks and both sides of Cross Street.
+  // Walkways across all 5 settlements.
   const cp = SETTLEMENTS[0];
   const hr = SETTLEMENTS[1];
+  const rc = SETTLEMENTS[2];
+  const mw = SETTLEMENTS[3];
   const lanes = [
     { a: V3(-7.4, -105), b: V3(-7.4, 122) },
     { a: V3(7.4, -105), b: V3(7.4, 122) },
@@ -647,10 +750,12 @@ export function createTown(scene, quality = 'high') {
     { a: V3(cp.x + 6.5, cp.z - 34), b: V3(cp.x + 6.5, cp.z + 32) },
     { a: V3(hr.x - 42, hr.z - 5.5), b: V3(hr.x + 42, hr.z - 5.5) },
     { a: V3(hr.x - 42, hr.z + 5.5), b: V3(hr.x + 42, hr.z + 5.5) },
+    { a: V3(rc.x - 26, rc.z - 5.5), b: V3(rc.x + 26, rc.z - 5.5) },
+    { a: V3(mw.x - 6.5, mw.z - 26), b: V3(mw.x - 6.5, mw.z + 26) },
   ];
-  for (let i = 0; i < 16; i++) {
+  for (let i = 0; i < 20; i++) {
     const r = buildRider({ ...looks[i % looks.length], seed: 100 + i });
-    const lane = i < 10 ? lanes[i % 4] : lanes[4 + ((i - 10) % 4)];
+    const lane = i < 10 ? lanes[i % 4] : lanes[4 + ((i - 10) % 6)];
     const t = Math.random();
     const p = lane.a.clone().lerp(lane.b, t);
     r.root.position.set(p.x, heightAt(p.x, p.z) + 0.22, p.z);
@@ -679,9 +784,59 @@ export function createTown(scene, quality = 'high') {
     folk.push(f);
   }
 
+  // ---- Travelling NPC Riders & Horse-Drawn Wagons along the dirt roads.
+  const travellers = [];
+  const roadCount = ROADS.length;
+  const wagonCount = quality === 'low' ? 2 : 4;
+  const riderCount = quality === 'low' ? 3 : 5;
+  const coatPalette = [0x4a2412, 0x1a1412, 0x6a2e14, 0x8a8680, 0xb08840];
+  for (let i = 0; i < wagonCount; i++) {
+    const wg = new THREE.Group();
+    const h = buildSculptedHorse({ color: coatPalette[i % coatPalette.length], seed: 300 + i });
+    h.root.position.set(0, 0, 2.3);
+    wg.add(h.root);
+    const body = new THREE.Mesh(new THREE.BoxGeometry(1.5, 0.75, 3.1), mats.trim);
+    body.position.set(0, 1.15, -0.6);
+    body.castShadow = true;
+    wg.add(body);
+    if (i % 2 === 0) {
+      // Stagecoach / covered wagon canvas top.
+      const hoop = new THREE.Mesh(new THREE.CylinderGeometry(0.76, 0.76, 3.0, 10, 1, false, 0, Math.PI), mats.paint);
+      hoop.rotation.z = Math.PI / 2;
+      hoop.rotation.y = Math.PI / 2;
+      hoop.position.set(0, 1.52, -0.6);
+      hoop.castShadow = true;
+      wg.add(hoop);
+    }
+    const driver = buildRider({ ...looks[i % looks.length], seed: 400 + i });
+    driver.sit();
+    driver.root.position.set(0.35, 1.25, 0.6);
+    wg.add(driver.root);
+    const wMeshes = [];
+    for (const [wx, wz, r] of [[-0.85, -1.6, 0.62], [0.85, -1.6, 0.62], [-0.85, 0.35, 0.48], [0.85, 0.35, 0.48]]) {
+      const wm = new THREE.Mesh(new THREE.TorusGeometry(r, 0.055, 6, 16), mats.dark);
+      wm.rotation.y = Math.PI / 2;
+      wm.position.set(wx, r, wz);
+      wm.castShadow = true;
+      wg.add(wm);
+      wMeshes.push({ wm, r });
+    }
+    group.add(wg);
+    travellers.push({ kind: 'wagon', root: wg, horse: h, driver, wheels: wMeshes, roadIdx: i % roadCount, idx: Math.floor((i * 17) % ROADS[i % roadCount].length), dir: i % 2 === 0 ? 1 : -1, speed: 3.8 + (i % 3) * 0.6 });
+  }
+  for (let i = 0; i < riderCount; i++) {
+    const h = buildSculptedHorse({ color: coatPalette[(i + 2) % coatPalette.length], seed: 500 + i });
+    const r = buildRider({ ...looks[(i + 1) % looks.length], seed: 600 + i });
+    h.saddleAnchor.add(r.root);
+    r.root.position.set(0, 0.02, 0);
+    group.add(h.root);
+    const ri = (i + 1) % roadCount;
+    travellers.push({ kind: 'rider', root: h.root, horse: h, rider: r, roadIdx: ri, idx: Math.floor((i * 23) % ROADS[ri].length), dir: i % 2 === 0 ? 1 : -1, speed: 4.8 + (i % 3) * 1.1 });
+  }
+
   scene.add(group);
   group.updateMatrixWorld(true);
-  const moving = new Set([mill, ...folk.map((f) => f.r.root)]);
+  const moving = new Set([mill, ...folk.map((f) => f.r.root), ...travellers.map((tr) => tr.root)]);
   for (const c of group.children) {
     if (moving.has(c)) continue;
     c.matrixAutoUpdate = false;
@@ -689,7 +844,31 @@ export function createTown(scene, quality = 'high') {
   }
   const folkDist2 = (quality === 'low' ? 55 : 80) ** 2;
   const folkShadow2 = (quality === 'low' ? 20 : 30) ** 2;
+  const travDist2 = (quality === 'low' ? 95 : 150) ** 2;
   const _fp = new THREE.Vector3();
+  const LINES = {
+    clear: [
+      'Hotter than a blacksmith’s anvil out here.',
+      'Dustwater’s Sheriff keeps a sharp eye on newcomers.',
+      'Heard Silas Crane’s boys were spotted near Red Butte.',
+      'Stage from Hollow Rock is running late again.',
+      'Careful riding north—wolves been howling in the pines.',
+    ],
+    storm: [
+      'Best get under a porch before the sky cracks open!',
+      'Thunder’s rolling off the mesas—bad night for riding.',
+      'Rain turns the arroyo into a rushing torrent.',
+    ],
+    dusk: [
+      'Lanterns are lit. Better stay off the trails after dark.',
+      'Sundown’s when the outlaws come out of the canyons.',
+    ],
+    wanted: [
+      'Whoa now—I know that face from the Sheriff’s poster!',
+      'Dustwater HQ put a price on your head, stranger.',
+    ],
+  };
+  let lastChatter = -10;
   return {
     board: new THREE.Vector3(bx - 1.2, by, bz),
     claimSpot: new THREE.Vector3(bx - 1.2, by, bz),
@@ -697,7 +876,24 @@ export function createTown(scene, quality = 'high') {
     colliders,
     fronts,
     faces,
+    stations,
     folk,
+    travellers,
+    randomLine(ctx = {}) {
+      const pool = ctx.wanted ? LINES.wanted : ctx.storm > 0.45 ? LINES.storm : ctx.dusk > 0.55 ? LINES.dusk : LINES.clear;
+      return pool[Math.floor(Math.random() * pool.length)];
+    },
+    nearbyChatter(pos, t, ctx = {}) {
+      if (t - lastChatter < 11) return null;
+      for (const f of folk) {
+        if (!f.alive || f.flee > 0) continue;
+        if (f.r.root.position.distanceTo(pos) < 4.5) {
+          lastChatter = t;
+          return this.randomLine(ctx);
+        }
+      }
+      return null;
+    },
     // Gunfire nearby sends people running.
     alarm(pos, radius = 60) {
       for (const f of folk) if (f.alive && f.r.root.position.distanceTo(pos) < radius) f.flee = 10 + Math.random() * 6;
@@ -709,6 +905,38 @@ export function createTown(scene, quality = 'high') {
       mats.glass.emissiveIntensity = (0.15 + glow * 1.85) * flicker;
       lanternMat.emissiveIntensity = (0.12 + glow * 2.5) * flicker;
       const stormy = storm > 0.45;
+      // Update road traffic (wagons & mounted NPCs).
+      for (const tr of travellers) {
+        const road = ROADS[tr.roadIdx];
+        const nextIdx = tr.idx + tr.dir;
+        if (nextIdx < 0 || nextIdx >= road.length) {
+          tr.dir *= -1;
+          continue;
+        }
+        const [ax, az] = road[tr.idx];
+        const [bx2, bz2] = road[nextIdx];
+        const segLen = Math.max(0.1, Math.hypot(bx2 - ax, bz2 - az));
+        tr.prog = (tr.prog || 0) + (tr.speed * dt) / segLen;
+        if (tr.prog >= 1) {
+          tr.prog -= 1;
+          tr.idx = nextIdx;
+        }
+        const px = THREE.MathUtils.lerp(ax, bx2, tr.prog || 0);
+        const pz = THREE.MathUtils.lerp(az, bz2, tr.prog || 0);
+        const d2 = camPos ? (px - camPos.x) ** 2 + (pz - camPos.z) ** 2 : 0;
+        tr.root.visible = d2 < travDist2;
+        if (!tr.root.visible) continue;
+        const yaw = Math.atan2(bx2 - ax, bz2 - az);
+        const bh = bridgeHeight(px, pz);
+        const py = Math.max(heightAt(px, pz), bh);
+        tr.root.position.set(px, py, pz);
+        tr.root.rotation.y = yaw;
+        const hr = tr.horse.animate(dt, tr.speed, t, 0);
+        if (tr.rider) tr.rider.animate(0, 0, true, t, hr.phase, hr.bounce * 0.4, false, 0);
+        if (tr.wheels) {
+          for (const w of tr.wheels) w.wm.rotation.x += (tr.speed * dt) / w.r;
+        }
+      }
       for (const f of folk) {
         const d2 = camPos ? f.r.root.position.distanceToSquared(camPos) : 0;
         const far = d2 > folkDist2;

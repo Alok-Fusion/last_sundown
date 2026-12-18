@@ -154,10 +154,28 @@ let dustAcc = 0;
 const audio = new Audio();
 if (typeof savedSettings?.volume === 'number') audio.setVolume(savedSettings.volume);
 
+function setLoadProgress(pct, stage) {
+  const fill = $('loadFill');
+  const st = $('loadStage');
+  const pc = $('loadPct');
+  if (fill) fill.style.width = `${pct}%`;
+  if (st) st.textContent = stage;
+  if (pc) pc.textContent = `${pct}% · ${Math.max(0, 100 - pct)}% remaining`;
+}
+const nextPaint = () => new Promise((r) => requestAnimationFrame(() => r()));
+
 async function buildWorld() {
+  setLoadProgress(8, 'Setting up sky & sun lighting…');
+  await nextPaint();
   env = new Environment(renderer, scene, quality);
+
+  setLoadProgress(22, 'Sculpting valley terrain & sandstone mesas…');
+  await nextPaint();
   terrain = createTerrain(quality);
   scene.add(terrain);
+
+  setLoadProgress(36, 'Carving rivers & bridges…');
+  await nextPaint();
   river = createRiver(scene, quality);
   river2 = createRiver(scene, quality, 'south');
   for (const m of [terrain, river.mesh, river2.mesh]) {
@@ -165,12 +183,26 @@ async function buildWorld() {
     m.matrixAutoUpdate = false;
     m.matrixWorldAutoUpdate = false;
   }
+
+  setLoadProgress(52, 'Planting pine forests & desert flora…');
+  await nextPaint();
   veg = createVegetation(scene, quality);
+
+  setLoadProgress(68, 'Building Dustwater & 4 frontier towns…');
+  await nextPaint();
   town = createTown(scene, quality);
   weather = new Weather({ scene, env, audio, terrainUniforms: terrain.userData.uniforms, river, town, quality });
   colliders = town.colliders;
   hoofDust = new HoofDust(scene, quality === 'high' ? 500 : 300);
+
+  setLoadProgress(80, 'Populating wildlife, riders & wagons…');
+  await nextPaint();
   wildlife = new Wildlife(scene, quality);
+  wildlife.onAttack = (dmg, fromPos) => {
+    if (fight.dead) return;
+    if (player.mounted && !steed.dead && Math.random() < 0.45) damageHorse(dmg);
+    else combat.damage(dmg, fromPos);
+  };
   rider = buildRider({ ...LOOKS.look_default, seed: 4242, longGuns: true });
   scene.add(rider.root);
 
@@ -188,12 +220,14 @@ async function buildWorld() {
   combat = new Combat({ scene, camera, audio, dust: hoofDust });
   combat.onHit = (hit) => {
     if (hit?.npc?.isAnimal && hit.killed) {
-      missions.money += 12;
+      const val = hit.npc.peltValue || 12;
+      missions.money += val;
       missions.updateMoney();
-      missions.toast('Clean kill. <b>+$12</b> for the deer pelt.', 2200);
+      missions.toast(`Clean kill. <b>+$${val}</b> for the pelt.`, 2200);
     }
-    if (hit?.npc?.isCivilian) law.crime(hit.killed ? 'kill' : 'shot');
-    else if (hit?.npc?.isLaw) law.crime(hit.killed ? 'lawman' : 'shot');
+    const me = player.mounted ? steed.pos : player.pos;
+    if (hit?.npc?.isCivilian) law.crime(hit.killed ? 'kill' : 'shot', me);
+    else if (hit?.npc?.isLaw) law.crime(hit.killed ? 'lawman' : 'shot', me);
   };
   duel = new Duel({ camera, audio });
   missions = new Missions({ scene, town, audio, combat, getHorseRoot: () => horse.root });
@@ -235,6 +269,8 @@ async function buildWorld() {
       } else if (it.id === 'oats') {
         steed.stamina = 1;
         steed.winded = false;
+        steed.health = steed.maxHealth;
+        if (steed.dead) reviveHorse(true);
       }
       saveGame();
     },
@@ -264,6 +300,7 @@ async function buildWorld() {
   } catch {
     renderer.compile(scene, camera);
   }
+  setLoadProgress(92, 'Uploading textures & compiling shaders…');
   await whenTexturesReady();
   // One real frame with everything visible uploads all textures and fills the shadow map.
   renderer.render(scene, camera);
@@ -272,6 +309,7 @@ async function buildWorld() {
   renderer.render(scene, camera);
   hidden.forEach((o) => (o.visible = false));
   cleanup();
+  setLoadProgress(100, 'Ready to ride.');
 }
 
 // ---------------------------------------------------------------- state
@@ -284,6 +322,10 @@ const steed = {
   cruise: 2, // gait W rides at: 1 walk, 2 trot, 3 canter
   winded: false,
   stamina: 1,
+  health: 100,
+  maxHealth: 100,
+  dead: false,
+  deadT: 0,
   yawRate: 0,
   pitch: 0,
   roll: 0,
@@ -425,6 +467,7 @@ window.addEventListener('keydown', (e) => {
   if (k === 'Digit1') selectWeapon('revolver');
   if (k === 'Digit2') selectWeapon('rifle');
   if (k === 'Digit3') selectWeapon('shotgun');
+  if (k === 'Digit4') selectWeapon('sharps');
   if (k === 'KeyT') ui.g.toggleAutoAim();
   if (k === 'KeyB') {
     const msg = law.bribe(missions, player.mounted ? steed.pos : player.pos);
@@ -438,15 +481,20 @@ window.addEventListener('keydown', (e) => {
   if (k === 'KeyE') {
     const at = player.mounted ? steed.pos : player.pos;
     const shopName = nearShop(at);
-    const sheriff = town.fronts.SHERIFF;
+    const ns = law.nearestStation(at);
+    const nearFolk = town.folk.find((f) => f.alive && f.flee <= 0 && f.r.root.position.distanceTo(at) < 3.0);
     if (quests.interact(at, steed.pos)) {
       // a conversation or quest item
     } else if (missions.interact(at, steed.pos)) {
       // handled by the bounty system
-    } else if (law.bounty > 0 && sheriff && Math.hypot(sheriff.x - at.x, sheriff.z - at.z) < 3.4) {
+    } else if (law.bounty > 0 && ns && ns.dist < 4.2) {
       missions.toast(law.payOff(missions));
     } else if (shopName && !player.mounted) shop.show(shopName);
-    else toggleMount();
+    else if (!player.mounted && steed.pos.distanceTo(at) < 3.2 && !steed.dead) mountRider();
+    else if (player.mounted) dismountRider();
+    else if (nearFolk) {
+      missions.toast(`“${town.randomLine({ wanted: law.bounty > 0, storm: weather.cur.storm, dusk: env.dusk })}”`, 3600);
+    } else toggleMount();
   }
   if (k === 'KeyH') whistle();
   if (k === 'KeyR') combat.reload();
@@ -581,12 +629,43 @@ function dismountRider() {
 
 function toggleMount() {
   if (player.mounted) dismountRider();
-  else if (player.pos.distanceTo(steed.pos) < 3.2) mountRider();
+  else if (!steed.dead && player.pos.distanceTo(steed.pos) < 3.2) mountRider();
+  else if (steed.dead && player.pos.distanceTo(steed.pos) < 3.2) missions.toast('Your horse is dead. Wait a moment or visit a Livery Stable.');
+}
+
+function damageHorse(amount) {
+  if (steed.dead) return;
+  steed.health = Math.max(0, steed.health - amount);
+  if (steed.health <= 0) {
+    steed.dead = true;
+    steed.deadT = 0;
+    steed.speed = 0;
+    steed.called = false;
+    if (player.mounted) dismountRider();
+    missions.toast('<b>Your horse was killed!</b> A stray will find you soon, or visit a Livery Stable.', 4500);
+  }
+}
+
+function reviveHorse(nearPlayer = false) {
+  steed.dead = false;
+  steed.deadT = 0;
+  steed.health = steed.maxHealth;
+  steed.stamina = 1;
+  steed.winded = false;
+  if (nearPlayer) {
+    steed.pos.set(player.pos.x + 6, 0, player.pos.z + 6);
+    steed.pos.y = groundAt(steed.pos.x, steed.pos.z);
+  }
+  horse.root.rotation.set(0, steed.yaw, 0);
 }
 
 function whistle() {
   audio.whistle();
-  if (!player.mounted) steed.called = true;
+  if (steed.dead && steed.deadT > 18) {
+    reviveHorse(true);
+    missions.toast('A fresh mount answers your whistle.');
+  }
+  if (!player.mounted && !steed.dead) steed.called = true;
 }
 
 // ---------------------------------------------------------------- upgrades & saving
@@ -745,7 +824,7 @@ function loadGame() {
   if (d.law) law.bounty = d.law.bounty || 0;
   if (typeof d.autoAim === 'boolean') state.autoAim = d.autoAim;
   if (d.ammo) Object.assign(combat.ammoBy, d.ammo);
-  if (d.weapon && (d.weapon === 'revolver' || state.owned.includes('w_' + d.weapon))) {
+  if (d.weapon && WEAPONS[d.weapon] && (d.weapon !== 'sharps' || state.owned.includes('w_sharps'))) {
     combat.weapon = d.weapon;
     state.weapon = d.weapon;
     rider.setWeapon(d.weapon);
@@ -797,11 +876,11 @@ function allTargets() {
   return [...missions.npcs, ...quests.hostiles, ...law.lawmen, ...town.folk, ...wildlife.targets];
 }
 function hostileTargets() {
-  return [...missions.npcs, ...quests.hostiles, ...(law.stars > 0 ? law.lawmen : [])].filter((n) => n.alive && n.state !== 'surrendered' && n.state !== 'duel');
+  return [...missions.npcs, ...quests.hostiles, ...(law.stars > 0 ? law.lawmen : []), ...wildlife.hostiles].filter((n) => n.alive && n.state !== 'surrendered' && n.state !== 'duel');
 }
 
 function selectWeapon(id) {
-  if (id !== 'revolver' && !state.owned.includes('w_' + id)) {
+  if (id === 'sharps' && !state.owned.includes('w_sharps')) {
     missions.toast(`You don't own a ${WEAPONS[id].name}. The Gunsmith sells one.`);
     return;
   }
@@ -817,7 +896,9 @@ const _aim = new THREE.Vector3();
 const _aimFwd = new THREE.Vector3();
 const _bestDir = new THREE.Vector3();
 let aimWasOn = false;
+let autoAimLocked = false;
 function autoAim(dt, aiming) {
+  autoAimLocked = false;
   if (!aiming || !state.autoAim) {
     aimWasOn = aiming;
     return;
@@ -827,21 +908,25 @@ function autoAim(dt, aiming) {
   let bestAng = Infinity;
   let hasBest = false;
   for (const n of hostileTargets()) {
-    _aim.set(n.pos.x, n.pos.y + 1.3, n.pos.z).sub(camera.position);
+    const hs = n.hitSpheres ? n.hitSpheres() : null;
+    const tgtPos = hs && hs[1] ? hs[1].c : null;
+    if (tgtPos) _aim.copy(tgtPos).sub(camera.position);
+    else _aim.set(n.pos.x, n.pos.y + (n.isAnimal ? 0.75 : 1.3), n.pos.z).sub(camera.position);
     const d = _aim.length();
-    if (d > range) continue;
+    if (d > range || d < 0.8) continue;
     const ang = _aimFwd.angleTo(_aim);
-    if (ang < 0.26 && ang < bestAng) {
+    if (ang < 0.38 && ang < bestAng) {
       bestAng = ang;
       _bestDir.copy(_aim).normalize();
       hasBest = true;
     }
   }
   if (hasBest) {
+    autoAimLocked = true;
     const yawT = Math.atan2(-_bestDir.x, -_bestDir.z);
-    const pitchT = Math.asin(-_bestDir.y);
-    // Snap most of the way when aiming starts, then gently track.
-    const k = !aimWasOn ? 0.85 : Math.min(1, dt * 7);
+    const pitchT = Math.asin(THREE.MathUtils.clamp(-_bestDir.y, -0.99, 0.99));
+    // Snap most of the way when aiming starts, then track smoothly.
+    const k = !aimWasOn ? 0.9 : Math.min(1, dt * 12);
     cam.yaw += wrapAngle(yawT - cam.yaw) * k;
     cam.pitch += (THREE.MathUtils.clamp(pitchT, -0.5, 1.25) - cam.pitch) * k;
   }
@@ -881,7 +966,8 @@ function enemyShoot(npc, dist) {
   if (combat.steadyOn) chance *= 0.5;
   const head = (player.mounted ? steed.pos : player.pos).clone().add(new THREE.Vector3(0, player.mounted ? 2.3 : 1.5, 0));
   if (Math.random() < chance) {
-    combat.damage(8 + Math.random() * 6, npc.pos);
+    if (player.mounted && !steed.dead && Math.random() < 0.28) damageHorse(7 + Math.random() * 6);
+    else combat.damage(8 + Math.random() * 6, npc.pos);
     combat.tracer(muzzle, head);
   } else {
     const miss = head.clone().add(new THREE.Vector3((Math.random() - 0.5) * 3, (Math.random() - 0.3) * 2, (Math.random() - 0.5) * 3));
@@ -1012,6 +1098,16 @@ function updatePlayerOnFoot(dt, aiming) {
 }
 
 function updateHorse(dt) {
+  if (steed.dead) {
+    steed.deadT += dt;
+    steed.speed = 0;
+    const fall = Math.min(1, steed.deadT / 0.6);
+    horse.root.position.copy(steed.pos);
+    horse.root.rotation.set(0, steed.yaw, fall * fall * 1.48);
+    const res = horse.animate(dt, 0, clock.elapsedTime, 0);
+    if (steed.deadT > 22) reviveHorse(true);
+    return res;
+  }
   let target = 0;
   let turn = 0;
   let braking = false;
@@ -1244,7 +1340,8 @@ function updateCamera(dt, horseRes, aiming) {
 function updateHud(aiming) {
   const prompt = $('prompt');
   const at = player.mounted ? steed.pos : player.pos;
-  const mp = quests.prompt(at) || missions.prompt(at) || (law.bounty > 0 && town.fronts.SHERIFF && Math.hypot(town.fronts.SHERIFF.x - at.x, town.fronts.SHERIFF.z - at.z) < 3.4 ? `<kbd>E</kbd>Pay off your $${law.bounty} bounty` : null);
+  const ns = law.nearestStation(at);
+  const mp = quests.prompt(at) || missions.prompt(at) || (law.bounty > 0 && ns && ns.dist < 4.2 ? `<kbd>E</kbd>Pay $${law.bounty} at ${ns.station.label}` : null);
   let text = null;
   if (fight.dead || duel.active || posterOpen() || shop.open || ui.open || quests.dialogue) text = null;
   else if (mp) text = mp;
@@ -1270,8 +1367,24 @@ function updateHud(aiming) {
     gait.querySelector('#stamina div').style.width = `${steed.stamina * 100}%`;
   }
 
-  // Weapon HUD.
-  $('crosshair').classList.toggle('show', aiming);
+  // Weapon & Health HUD.
+  const ch = $('crosshair');
+  ch.classList.toggle('show', aiming);
+  ch.classList.toggle('locked', aiming && autoAimLocked);
+  const hb = $('healthBar')?.firstElementChild;
+  const hv = $('healthVal');
+  const hp = Math.max(0, Math.round(combat.health));
+  if (hb) hb.style.width = `${(hp / combat.maxHealth) * 100}%`;
+  if (hv) hv.textContent = String(hp);
+  const hh = $('horseHealth');
+  if (hh) {
+    hh.style.display = player.mounted && !steed.dead ? 'block' : 'none';
+    const hhb = $('horseBar')?.firstElementChild;
+    const hhv = $('horseVal');
+    const shp = Math.max(0, Math.round(steed.health));
+    if (hhb) hhb.style.width = `${(shp / steed.maxHealth) * 100}%`;
+    if (hhv) hhv.textContent = String(shp);
+  }
   const recent = clock.elapsedTime - fight.lastShot < 4;
   const reloading = combat.reloadT > 0;
   $('ammo').classList.toggle('show', (aiming || recent || reloading || combat.ammo === 0) && !duel.active);
@@ -1400,6 +1513,10 @@ function tick(fixedDt) {
   }
 
   const curSpeed = player.mounted ? Math.abs(steed.speed) : player.speed;
+  if (started && !paused && !duel.active && !quests.dialogue && !shop.open) {
+    const line = town.nearbyChatter(me, t, { wanted: law.bounty > 0, storm: weather.cur.storm, dusk: env.dusk });
+    if (line) missions.toast(`“${line}”`, 3000);
+  }
   if (curSpeed > 0.25 || aiming || keys.size > 0 || ui.open || shop.open || posterOpen() || quests.dialogue || duel.active) {
     idleTime = 0;
   } else {

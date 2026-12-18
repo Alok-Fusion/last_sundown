@@ -65,10 +65,12 @@ export function waterLevelSouth(x) {
 }
 
 // Settlements. Dustwater is a cross: Main Street north-south, Cross Street east-west at z = 50.
-// Copper Pass (mining camp) and Hollow Rock (ranch town) each have one street.
+// Copper Pass, Hollow Rock, Redwood Crossing, and Mesa Wells are outlying towns.
 export const SETTLEMENTS = [
-  { name: 'Copper Pass', x: -311, z: -311, along: 'z', half: 40 },
-  { name: 'Hollow Rock', x: 440, z: 0, along: 'x', half: 46 },
+  { name: 'Copper Pass', x: -311, z: -311, along: 'z', half: 48 },
+  { name: 'Hollow Rock', x: 440, z: 0, along: 'x', half: 52 },
+  { name: 'Redwood Crossing', x: 210, z: -360, along: 'x', half: 44 },
+  { name: 'Mesa Wells', x: -420, z: 260, along: 'z', half: 44 },
 ];
 export function townDist(x, z) {
   const a = Math.max(Math.abs(x) - 30, Math.abs(z) - 125, 0);

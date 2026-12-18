@@ -4,13 +4,17 @@ import * as THREE from 'three';
 // A coarse grid makes "distance to the nearest road" cheap enough to use in terrain height.
 const WAYPOINTS = [
   // Dustwater, Cross Street west end -> Copper Pass (north-west).
-  [[-128, 50], [-175, 10], [-215, -70], [-245, -160], [-280, -240], [-311, -280]],
+  [[-128, 50], [-175, 10], [-215, -70], [-245, -160], [-280, -240], [-311, -270]],
   // Dustwater, Cross Street east end -> over the river -> Hollow Rock (east).
   [[128, 50], [180, 44], [236, 40], [300, 28], [370, 12], [428, 0]],
   // Dustwater, Main Street end -> south, across the south river, into the hills.
   [[0, 128], [-10, 210], [-30, 300], [-55, 400], [-70, 480], [-85, 570], [-60, 640]],
-  // Copper Pass -> Hollow Rock the long way round the north.
-  [[-311, -335], [-200, -420], [-60, -470], [80, -430], [210, -360], [330, -220], [420, -60], [440, -36]],
+  // Copper Pass -> Redwood Crossing -> Hollow Rock (north loop).
+  [[-311, -350], [-200, -420], [-60, -460], [80, -420], [190, -360], [260, -330], [350, -200], [420, -60], [440, -36]],
+  // Dustwater west -> Mesa Wells (south-west).
+  [[-128, 50], [-200, 110], [-280, 175], [-355, 225], [-405, 255]],
+  // Mesa Wells -> Copper Pass (west frontier trail).
+  [[-420, 220], [-415, 110], [-395, -20], [-365, -160], [-325, -270]],
 ];
 
 export const ROADS = WAYPOINTS.map((pts) => {

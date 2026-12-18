@@ -15,8 +15,7 @@ export const SHOPS = {
     title: 'Gunsmith',
     line: '“Good iron keeps a man breathing.”',
     items: [
-      { id: 'w_rifle', name: 'Lever-Action Rifle', desc: '10 rounds, long range, zoom (key 2)', price: 250, kind: 'weapon' },
-      { id: 'w_shotgun', name: 'Double-Barrel Shotgun', desc: '2 shells, 9 pellets, brutal up close (key 3)', price: 200, kind: 'weapon' },
+      { id: 'w_sharps', name: 'Sharps Buffalo Rifle', desc: 'Scoped .50-70 single-shot, extreme range (key 4)', price: 240, kind: 'weapon' },
       { id: 'barrel', name: 'Rifled Barrels', desc: '40% tighter grouping on every gun', price: 120 },
       { id: 'loader', name: 'Speed Loader', desc: 'Reload about 45% faster', price: 90 },
       { id: 'rounds', name: 'Heavy Rounds', desc: 'Every gun hits 40% harder', price: 150 },

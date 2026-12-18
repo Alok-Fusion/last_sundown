@@ -673,18 +673,24 @@ export function buildHuman(opts = {}) {
       m.castShadow = true;
       g.add(m);
     };
-    if (kind === 'rifle') {
-      // Winchester-style lever-action carbine: octagonal barrel, mag tube, barrel bands, brass receiver, loop lever.
-      add(new THREE.CylinderGeometry(0.0085, 0.0105, 0.66, 6), mats.steel, 0, 0.022, 0.36, Math.PI / 2);
-      add(new THREE.CylinderGeometry(0.007, 0.007, 0.58, 6), mats.steel, 0, 0.003, 0.33, Math.PI / 2);
-      add(new THREE.BoxGeometry(0.003, 0.01, 0.014), mats.brass, 0, 0.032, 0.66); // front sight
-      add(new THREE.BoxGeometry(0.01, 0.008, 0.02), mats.steel, 0, 0.032, 0.14); // buckhorn rear sight
-      add(new THREE.BoxGeometry(0.03, 0.048, 0.16), mats.brass, 0, 0.005, -0.02); // brass receiver
+    if (kind === 'rifle' || kind === 'sharps') {
+      const isSharps = kind === 'sharps';
+      // Winchester carbine or long-barrelled Sharps Buffalo Rifle with brass telescopic scope.
+      add(new THREE.CylinderGeometry(0.0085, 0.011, isSharps ? 0.84 : 0.66, 6), mats.steel, 0, 0.022, isSharps ? 0.44 : 0.36, Math.PI / 2);
+      if (!isSharps) add(new THREE.CylinderGeometry(0.007, 0.007, 0.58, 6), mats.steel, 0, 0.003, 0.33, Math.PI / 2);
+      add(new THREE.BoxGeometry(0.003, 0.01, 0.014), mats.brass, 0, 0.032, isSharps ? 0.84 : 0.66); // front sight
+      add(new THREE.BoxGeometry(0.01, 0.008, 0.02), mats.steel, 0, 0.032, 0.14); // rear sight
+      if (isSharps) {
+        add(new THREE.CylinderGeometry(0.011, 0.011, 0.36, 8), mats.brass, 0, 0.05, 0.14, Math.PI / 2); // brass scope
+        add(new THREE.BoxGeometry(0.008, 0.016, 0.016), mats.steel, 0, 0.038, 0.03);
+        add(new THREE.BoxGeometry(0.008, 0.016, 0.016), mats.steel, 0, 0.038, 0.24);
+      }
+      add(new THREE.BoxGeometry(0.032, 0.048, 0.16), isSharps ? mats.steel : mats.brass, 0, 0.005, -0.02); // receiver
       add(new THREE.BoxGeometry(0.006, 0.02, 0.024), mats.steel, 0, 0.028, -0.09, -0.6); // hammer
-      add(new THREE.CylinderGeometry(0.016, 0.018, 0.3, 8), wood, 0, -0.002, 0.21, Math.PI / 2); // walnut forend
-      add(new THREE.BoxGeometry(0.034, 0.036, 0.016), mats.brass, 0, 0.008, 0.35); // forend band
-      add(new THREE.BoxGeometry(0.032, 0.034, 0.014), mats.brass, 0, 0.01, 0.56); // muzzle band
-      add(new THREE.TorusGeometry(0.032, 0.0045, 5, 14, Math.PI * 1.15), mats.steel, 0, -0.032, -0.01, 0, Math.PI / 2); // lever loop
+      add(new THREE.CylinderGeometry(0.016, 0.018, isSharps ? 0.36 : 0.3, 8), wood, 0, -0.002, isSharps ? 0.24 : 0.21, Math.PI / 2);
+      add(new THREE.BoxGeometry(0.034, 0.036, 0.016), mats.brass, 0, 0.008, 0.35);
+      add(new THREE.BoxGeometry(0.032, 0.034, 0.014), mats.brass, 0, 0.01, isSharps ? 0.72 : 0.56);
+      add(new THREE.TorusGeometry(0.032, 0.0045, 5, 14, Math.PI * 1.15), mats.steel, 0, -0.032, -0.01, 0, Math.PI / 2);
     } else {
       // Side-by-side double-barrel coach gun: twin barrels, center rib, brass bead, exposed hammers, break lever.
       for (const sx of [-0.013, 0.013]) add(new THREE.CylinderGeometry(0.0115, 0.0125, 0.56, 8), mats.steel, sx, 0.02, 0.31, Math.PI / 2);
@@ -702,7 +708,7 @@ export function buildHuman(opts = {}) {
     add(new THREE.BoxGeometry(0.037, 0.098, 0.012), mats.brass, 0, -0.055, -0.4, 0.12);
     mergeChildren(g);
     const muzzle = new THREE.Object3D();
-    muzzle.position.set(0, 0.022, kind === 'rifle' ? 0.69 : 0.6);
+    muzzle.position.set(0, 0.022, kind === 'sharps' ? 0.87 : kind === 'rifle' ? 0.69 : 0.6);
     g.add(muzzle);
     g.rotation.set(Math.PI / 2, 0, 0);
     g.position.copy(J.wrR).add(V(0.004, -0.07, 0.03));
@@ -710,7 +716,7 @@ export function buildHuman(opts = {}) {
     attach('handR', g);
     return { gun: g, muzzle };
   };
-  const guns = opts.longGuns ? { revolver: drawn, rifle: longGun('rifle'), shotgun: longGun('shotgun') } : { revolver: drawn };
+  const guns = opts.longGuns ? { revolver: drawn, rifle: longGun('rifle'), shotgun: longGun('shotgun'), sharps: longGun('sharps') } : { revolver: drawn };
   let weapon = 'revolver';
 
   mergeChildren(bone('head'));

@@ -235,9 +235,9 @@ export class UI {
     const side = q.list().filter((x) => !x.story);
     const row = (x) =>
       `<li class="${x.done ? 'done' : x.active ? 'active' : x.locked ? 'locked' : ''}">${x.done ? '✓' : x.active ? '▸' : x.locked ? '·' : '!'} ${x.title.replace(/^(Chapter \d|Side) · /, '')} <span>${x.done ? 'done' : x.active ? 'in progress' : x.locked ? 'locked' : `ask ${x.giver}`}</span></li>`;
-    const weapons = ['revolver', 'rifle', 'shotgun']
-      .filter((w) => w === 'revolver' || st.owned.includes('w_' + w))
-      .map((w, i) => `<li class="${combat.weapon === w ? 'active' : ''}"><kbd>${['revolver', 'rifle', 'shotgun'].indexOf(w) + 1}</kbd> ${WEAPONS[w].name} <span>${combat.ammoBy[w]}/${WEAPONS[w].mag}</span></li>`)
+    const weapons = ['revolver', 'rifle', 'shotgun', 'sharps']
+      .filter((w) => w !== 'sharps' || st.owned.includes('w_sharps'))
+      .map((w) => `<li class="${combat.weapon === w ? 'active' : ''}"><kbd>${['revolver', 'rifle', 'shotgun', 'sharps'].indexOf(w) + 1}</kbd> ${WEAPONS[w].name} <span>${combat.ammoBy[w]}/${WEAPONS[w].mag}</span></li>`)
       .join('');
     const upgrades = Object.values(SHOPS)
       .flatMap((s) => s.items)
@@ -259,7 +259,7 @@ export class UI {
           <h3>Controls</h3>
           <p class="keys">
             <kbd>WASD</kbd> move · <kbd>Shift</kbd> run / gallop · <kbd>C</kbd> pace · <kbd>E</kbd> talk / interact / mount · <kbd>H</kbd> whistle<br>
-            <kbd>RMB</kbd>/<kbd>F</kbd> aim · <kbd>Click</kbd> shoot · <kbd>R</kbd> reload · <kbd>1</kbd><kbd>2</kbd><kbd>3</kbd> weapons · hold <kbd>Q</kbd> Steady Hand<br>
+            <kbd>RMB</kbd>/<kbd>F</kbd> aim · <kbd>Click</kbd> shoot · <kbd>R</kbd> reload · <kbd>1</kbd><kbd>2</kbd><kbd>3</kbd><kbd>4</kbd> weapons · hold <kbd>Q</kbd> Steady Hand<br>
             <kbd>M</kbd> map · <kbd>I</kbd> journal · <kbd>B</kbd> bribe · <kbd>T</kbd> auto-aim · <kbd>K</kbd> weather · <kbd>[ ]</kbd> time
           </p>
         </div>

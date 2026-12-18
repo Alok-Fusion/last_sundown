@@ -58,8 +58,15 @@
       #toast.show { opacity: 1; }
       #marker { position: fixed; left: 0; top: 0; transform: translate(-50%, -100%); text-align: center; font-size: 12px; letter-spacing: 0.12em; text-shadow: 0 1px 4px rgba(0,0,0,0.9); display: none; white-space: nowrap; }
       #marker .pin { width: 12px; height: 12px; margin: 4px auto 0; border: 2px solid #f6d79a; transform: rotate(45deg); background: rgba(246,215,154,0.25); }
-      #crosshair { position: fixed; left: 50%; top: 50%; width: 6px; height: 6px; margin: -3px 0 0 -3px; border-radius: 50%; background: #fff; box-shadow: 0 0 3px #000; opacity: 0; transition: opacity 0.15s; }
+      #crosshair { position: fixed; left: 50%; top: 50%; width: 6px; height: 6px; margin: -3px 0 0 -3px; border-radius: 50%; background: #fff; box-shadow: 0 0 3px #000; opacity: 0; transition: opacity 0.15s, transform 0.12s, background 0.12s; }
       #crosshair.show { opacity: 0.85; }
+      #crosshair.locked { background: #f6d79a; transform: scale(1.45); box-shadow: 0 0 8px #e24; }
+      #healthHud { position: fixed; left: 28px; bottom: 28px; width: 170px; text-shadow: 0 2px 6px rgba(0,0,0,0.9); }
+      #healthHud .lbl { font-size: 11px; letter-spacing: 0.16em; text-transform: uppercase; opacity: 0.78; margin-bottom: 4px; display: flex; justify-content: space-between; }
+      #healthBar, #horseBar { width: 100%; height: 5px; background: rgba(0,0,0,0.5); border: 1px solid rgba(246,215,154,0.28); }
+      #healthBar div { height: 100%; width: 100%; background: #c84b38; transition: width 0.15s; }
+      #horseHealth { margin-top: 7px; display: none; }
+      #horseBar div { height: 100%; width: 100%; background: #d8a656; transition: width 0.15s; }
       #hitmarker { position: fixed; left: 50%; top: 50%; width: 22px; height: 22px; margin: -11px 0 0 -11px; opacity: 0; pointer-events: none;
         background: linear-gradient(45deg, transparent 45%, #fff 45%, #fff 55%, transparent 55%), linear-gradient(-45deg, transparent 45%, #fff 45%, #fff 55%, transparent 55%); }
       #hitmarker.show { animation: hm 0.25s ease-out; }
@@ -169,7 +176,13 @@
       #ending.show { opacity: 1; }
       #ending .big { font-size: 56px; letter-spacing: 0.25em; }
       #ending .small { font-size: 18px; opacity: 0.8; margin-top: 14px; max-width: 640px; line-height: 1.6; }
-      #loading { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; color: #e8d6b8; font: 16px Georgia, serif; letter-spacing: 0.3em; background: #1a120c; z-index: 5; }
+      #loading { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; color: #e8d6b8; font: 16px Georgia, serif; background: radial-gradient(ellipse at center, #2a1b12, #120c08); z-index: 5; text-align: center; padding: 24px; }
+      #loading .lt { font-size: clamp(32px, 6vw, 58px); letter-spacing: 0.24em; color: #f6d79a; margin-bottom: 12px; }
+      #loading .lstage { font-size: 14px; letter-spacing: 0.18em; text-transform: uppercase; opacity: 0.88; min-height: 20px; }
+      #loading .lbar { width: min(360px, 80vw); height: 5px; background: rgba(246,215,154,0.16); border: 1px solid rgba(246,215,154,0.35); margin: 14px 0 8px; }
+      #loading .lbar div { height: 100%; width: 0%; background: #f6d79a; transition: width 0.2s ease-out; }
+      #loading .lpct { font-size: 12px; letter-spacing: 0.14em; opacity: 0.72; }
+      #loading .lcred { margin-top: 28px; font-size: 12px; letter-spacing: 0.22em; text-transform: uppercase; opacity: 0.55; }
       #pause { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; background: rgba(10,6,3,0.62); z-index: 4; pointer-events: auto; font-family: Georgia, serif; color: #f1e4cc; }
       #pause.show { display: flex; }
       #pause .panel { width: min(440px, 90vw); padding: 26px 30px; background: rgba(24,16,10,0.96); border: 1px solid rgba(246,215,154,0.38); box-shadow: 0 20px 60px rgba(0,0,0,0.75); }
@@ -193,7 +206,13 @@
     </style>
   </head>
   <body>
-    <div id="loading">BUILDING THE VALLEY…</div>
+    <div id="loading">
+      <div class="lt">LAST SUNDOWN</div>
+      <div class="lstage" id="loadStage">Building the valley…</div>
+      <div class="lbar"><div id="loadFill"></div></div>
+      <div class="lpct" id="loadPct">0% · 100% remaining</div>
+      <div class="lcred">Created by Alok-Fusion</div>
+    </div>
     <div id="vignette"></div>
     <div class="hud">
       <div id="slowmo"></div>
@@ -219,6 +238,14 @@
       <div id="dead">YOU DIED</div>
       <div id="prompt"></div>
       <div id="gait"><div class="name">Walk</div><div id="stamina"><div></div></div></div>
+      <div id="healthHud">
+        <div class="lbl"><span>Health</span><span id="healthVal">100</span></div>
+        <div id="healthBar"><div></div></div>
+        <div id="horseHealth">
+          <div class="lbl" style="margin-top:4px"><span>Horse</span><span id="horseVal">100</span></div>
+          <div id="horseBar"><div></div></div>
+        </div>
+      </div>
       <div id="fps"></div>
       <div id="help" style="display:none">
         WASD move · Shift run / gallop · C pace · E mount / interact · H whistle<br />
@@ -256,7 +283,7 @@
         </div>
         <div class="controls">
           <kbd>WASD</kbd> Move · <kbd>Shift</kbd> Sprint/Gallop · <kbd>C</kbd> Pace · <kbd>E</kbd> Mount/Interact · <kbd>H</kbd> Whistle<br>
-          <kbd>RMB</kbd>/<kbd>F</kbd> Aim · <kbd>Click</kbd> Shoot · <kbd>R</kbd> Reload · <kbd>Q</kbd> Steady Hand · <kbd>1</kbd><kbd>2</kbd><kbd>3</kbd> Guns<br>
+          <kbd>RMB</kbd>/<kbd>F</kbd> Aim · <kbd>Click</kbd> Shoot · <kbd>R</kbd> Reload · <kbd>Q</kbd> Steady Hand · <kbd>1</kbd><kbd>2</kbd><kbd>3</kbd><kbd>4</kbd> Guns<br>
           <kbd>M</kbd> Map · <kbd>I</kbd> Journal · <kbd>B</kbd> Bribe · <kbd>K</kbd> Weather · <kbd>[ ]</kbd> Time · <kbd>Esc</kbd> Pause
         </div>
         <div class="hint"><kbd>Esc</kbd> Resume</div>
