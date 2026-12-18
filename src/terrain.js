@@ -190,6 +190,9 @@ export function createTerrain(quality = 'high') {
     uRain: { value: 0 },
     uRainT: { value: 0 },
     uStorm: { value: 0 },
+    uSnow: { value: 0 },
+    uAutumn: { value: 0 },
+    uSpring: { value: 0 },
   };
 
   material.onBeforeCompile = (shader) => {
@@ -219,7 +222,7 @@ export function createTerrain(quality = 'high') {
          varying vec3 vWNorm;
          uniform sampler2D tSandD, tSandN, tSandR, tRockD, tRockN, tRockR, tMudD, tMudN;
          uniform vec3 uSandMean, uRockMean, uMudMean;
-         uniform float uWet, uRain, uRainT, uStorm;
+         uniform float uWet, uRain, uRainT, uStorm, uSnow, uAutumn, uSpring;
          varying vec3 vBio;
          ${GLSL_NOISE}
          ${GLSL_TRIPLANAR}`
@@ -300,8 +303,11 @@ export function createTerrain(quality = 'high') {
         float greenMix = clamp(max(bank * 0.92, pasture * 0.65), 0.0, 1.0);
         float forest = vBio.y * (1.0 - rockMask);
         vec3 meadow = mix(vec3(0.26, 0.39, 0.15), vec3(0.38, 0.44, 0.2), lsFbm(xz * 0.08));
+        meadow = mix(meadow, vec3(0.24, 0.44, 0.14), uSpring * 0.45);
+        meadow = mix(meadow, vec3(0.56, 0.38, 0.16), uAutumn * 0.72);
         ground = mix(ground, meadow * (0.85 + 0.25 * fine), greenMix * 0.88);
         vec3 needles = mix(vec3(0.3, 0.22, 0.14), vec3(0.32, 0.34, 0.18), smoothstep(0.4, 0.7, lsFbm(xz * 0.15)));
+        needles = mix(needles, vec3(0.48, 0.3, 0.14), uAutumn * 0.55);
         ground = mix(ground, needles * (0.85 + 0.3 * fine), forest * 0.9);
         float roadM = vBio.z * (1.0 - rockMask);
         // Packed, wheel-worn dirt: darker and browner than the sand, with gravel speckle.
@@ -322,6 +328,9 @@ export function createTerrain(quality = 'high') {
         albedo = mix(albedo, vec3(0.2, 0.17, 0.13), edge * 0.75);
         // Rain darkens everything.
         albedo *= 1.0 - uWet * 0.38;
+        // Winter snow dusting on gentle slopes & mesa tops.
+        float snowMask = smoothstep(0.12, 0.85, uSnow) * (1.0 - smoothstep(0.28, 0.56, slope)) * (0.55 + 0.45 * lsFbm(xz * 0.06));
+        albedo = mix(albedo, vec3(0.86, 0.89, 0.93), snowMask * 0.88);
         diffuseColor.rgb = albedo;
         vec3 lsWorldN = normalize(mix(wn, mix(groundN, rockN, rockMask), texFade));
         float lsRough = mix(mix(0.75 + sandRough * 0.25, rockRough, rockMask), 0.95, 1.0 - texFade);

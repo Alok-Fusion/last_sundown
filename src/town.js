@@ -520,6 +520,11 @@ export function createTown(scene, quality = 'high') {
     const y = heightAt(wx, wz);
     const base = new THREE.Matrix4().compose(new THREE.Vector3(wx, y, wz), new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), ry), new THREE.Vector3(1, 1, 1));
     const L = (lx, ly, lz) => base.clone().multiply(M(lx, ly, lz));
+    const wPts = [[-0.9, -1.75], [0.9, -1.75], [-0.9, 1.75], [0.9, 1.75]].map(([lx, lz]) => new THREE.Vector3(lx, 0, lz).applyMatrix4(base));
+    colliders.push({
+      minX: Math.min(...wPts.map((p) => p.x)), maxX: Math.max(...wPts.map((p) => p.x)),
+      minZ: Math.min(...wPts.map((p) => p.z)), maxZ: Math.max(...wPts.map((p) => p.z)),
+    });
     box('trim', 1.5, 0.12, 3.4, L(0, 0.95, 0));
     for (const sx of [-0.72, 0.72]) box('trim', 0.08, 0.5, 3.4, L(sx, 1.2, 0));
     for (const sz of [-1.68, 1.68]) box('trim', 1.5, 0.5, 0.08, L(0, 1.2, sz));

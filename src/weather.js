@@ -1,6 +1,13 @@
 import * as THREE from 'three';
 
-// Dynamic weather + a moving sun. Each weather state is a set of targets that the
+const SEASONS = ['Spring', 'Summer', 'Autumn', 'Winter'];
+function seasonWeight(p, center) {
+  let d = Math.abs(p - center);
+  if (d > 2) d = 4 - d;
+  return Math.max(0, 1 - d * 1.25);
+}
+
+// Dynamic weather + a moving sun + automatic season cycle. Each weather state is a set of targets that the
 // current state eases towards, so changes roll in over tens of seconds.
 const PRESETS = {
   clear: { label: 'Clear', cloud: 0.22, density: 0.3, fog: 1.0, rain: 0, wind: 0.5, dim: 1.0, storm: 0, dust: 0 },
@@ -46,37 +53,41 @@ function rainLines(count) {
   g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
   g.setAttribute('aEnd', new THREE.BufferAttribute(end, 1));
   g.setAttribute('aSeed', new THREE.BufferAttribute(seed, 1));
-  const uniforms = { uTime: { value: 0 }, uCam: { value: new THREE.Vector3() }, uWind: { value: new THREE.Vector2(1, 0.4) }, uLight: { value: 1 } };
+  const uniforms = { uTime: { value: 0 }, uCam: { value: new THREE.Vector3() }, uWind: { value: new THREE.Vector2(1, 0.4) }, uLight: { value: 1 }, uSnow: { value: 0 } };
   const m = new THREE.ShaderMaterial({
     uniforms,
     transparent: true,
     depthWrite: false,
     vertexShader: /* glsl */ `
-      uniform float uTime;
+      uniform float uTime, uSnow;
       uniform vec3 uCam;
       uniform vec2 uWind;
       attribute float aEnd;
       attribute float aSeed;
       varying float vA;
       void main() {
-        float speed = 11.0 + aSeed * 4.0;
+        float speed = mix(11.0 + aSeed * 4.0, 2.8 + aSeed * 1.5, uSnow);
         vec3 rel;
         rel.y = mod(position.y * 0.8 - uTime * speed, 24.0) - 8.0;
         float drift = (rel.y + 8.0) * 0.12;
-        rel.x = mod(position.x * 0.6 - uCam.x + uWind.x * drift, 36.0) - 18.0;
-        rel.z = mod(position.z * 0.6 - uCam.z + uWind.y * drift, 36.0) - 18.0;
+        float swirl = sin(uTime * 1.5 + aSeed * 14.0) * uSnow * 0.45;
+        rel.x = mod(position.x * 0.6 - uCam.x + uWind.x * drift + swirl, 36.0) - 18.0;
+        rel.z = mod(position.z * 0.6 - uCam.z + uWind.y * drift + cos(uTime * 1.3 + aSeed * 11.0) * uSnow * 0.45, 36.0) - 18.0;
         vec3 wp = vec3(uCam.x, uCam.y, uCam.z) + rel;
         vec3 vel = normalize(vec3(-uWind.x * 0.15, -1.0, -uWind.y * 0.15));
-        wp -= vel * aEnd * (0.5 + aSeed * 0.3);
+        wp -= vel * aEnd * mix(0.5 + aSeed * 0.3, 0.1, uSnow);
         vec4 mv = viewMatrix * vec4(wp, 1.0);
         gl_Position = projectionMatrix * mv;
         float d = length(rel);
         vA = smoothstep(19.0, 5.0, d) * smoothstep(0.3, 1.5, d);
       }`,
     fragmentShader: /* glsl */ `
-      uniform float uLight;
+      uniform float uLight, uSnow;
       varying float vA;
-      void main() { gl_FragColor = vec4(vec3(0.7, 0.73, 0.78) * uLight, 0.28 * vA); }`,
+      void main() {
+        vec3 col = mix(vec3(0.7, 0.73, 0.78), vec3(0.95, 0.97, 1.0), uSnow);
+        gl_FragColor = vec4(col * uLight, mix(0.28, 0.68, uSnow) * vA);
+      }`,
   });
   const lines = new THREE.LineSegments(g, m);
   lines.frustumCulled = false;
@@ -101,6 +112,12 @@ export class Weather {
     this.thunderAt = -1;
     this.day = 0.06; // 0 = sunrise, 0.5 = noon, 1 = sunset
     this.dayLength = 24 * 60; // seconds of daylight
+    this.seasonProg = 0.25; // 0-1 Spring, 1-2 Summer, 2-3 Autumn, 3-4 Winter
+    this.seasonLength = 150; // seconds per season (automatic cycle)
+    this.seasonIdx = 0;
+    this.onSeasonChange = null;
+    this.winterFog = new THREE.Color(0.76, 0.81, 0.86);
+    this.autumnFog = new THREE.Color(0.78, 0.58, 0.38);
     this.lastElev = -99;
     this.rain = rainLines(quality === 'high' ? 6000 : quality === 'med' ? 4500 : 2500);
     scene.add(this.rain.lines);
@@ -141,7 +158,13 @@ export class Weather {
     const m = Math.floor((hour - h) * 60 / 15) * 15;
     const ampm = h >= 12 ? 'pm' : 'am';
     const h12 = ((h + 11) % 12) + 1;
-    return `${this.target.label} · ${h12}:${String(m).padStart(2, '0')} ${ampm}`;
+    const season = SEASONS[this.seasonIdx] || 'Spring';
+    let wLabel = this.target.label;
+    if (this.seasonIdx === 3) {
+      if (this.name === 'rain') wLabel = 'Snowfall';
+      else if (this.name === 'storm') wLabel = 'Blizzard';
+    }
+    return `${season} · ${wLabel} · ${h12}:${String(m).padStart(2, '0')} ${ampm}`;
   }
 
   shiftTime(dir) {
@@ -155,6 +178,17 @@ export class Weather {
     if (this.timer <= 0) this.set(pickNext(this.name));
     const c = this.cur;
     for (const k of KEYS) c[k] = THREE.MathUtils.damp(c[k], this.target[k], 0.07, dt);
+
+    // Automatic season progression.
+    this.seasonProg = (this.seasonProg + dt / this.seasonLength) % 4;
+    const nextSeasonIdx = Math.floor(this.seasonProg) % 4;
+    if (nextSeasonIdx !== this.seasonIdx) {
+      this.seasonIdx = nextSeasonIdx;
+      this.onSeasonChange?.(SEASONS[nextSeasonIdx]);
+    }
+    const sSpring = seasonWeight(this.seasonProg, 0.5);
+    const sAutumn = seasonWeight(this.seasonProg, 2.5);
+    const sWinter = seasonWeight(this.seasonProg, 3.5);
 
     // Sun path: east to west; brief night at the wrap.
     this.day = (this.day + dt / this.dayLength) % 1;
@@ -171,8 +205,15 @@ export class Weather {
     u.cloudDensity.value = c.density;
     u.cloudSpeed.value = 0.000012 * (0.6 + c.wind);
     env.weatherDim = c.dim * this.nightDim;
-    env.fog.density = 0.0011 * c.fog;
-    if (env.baseFog) env.fog.color.copy(env.baseFog).lerp(this.stormGray, c.storm * 0.75).lerp(this.dustBrown, c.dust * 0.8).multiplyScalar(0.55 + 0.45 * this.nightDim);
+    env.fog.density = 0.0011 * c.fog * (1 + sWinter * 0.25);
+    if (env.baseFog) {
+      env.fog.color.copy(env.baseFog)
+        .lerp(this.autumnFog, sAutumn * 0.22)
+        .lerp(this.winterFog, sWinter * 0.45)
+        .lerp(this.stormGray, c.storm * 0.75)
+        .lerp(this.dustBrown, c.dust * 0.8)
+        .multiplyScalar(0.55 + 0.45 * this.nightDim);
+    }
 
     // Sky haze: storm grey or dust brown, tinted by the fog so it sits in the scene.
     this.haze.position.copy(camPos);
@@ -180,22 +221,27 @@ export class Weather {
     this.hazeMat.uniforms.uAmount.value = hz;
     this.hazeMat.uniforms.uColor.value.copy(env.fog.color).multiplyScalar(c.dust > c.storm ? 1.0 : 0.8 + this.flash * 0.6);
 
-    // Rain streaks.
+    // Rain / Snow streaks.
     const ru = this.rain.uniforms;
     ru.uTime.value = t;
     ru.uCam.value.copy(camPos);
     ru.uWind.value.set(1, 0.45).multiplyScalar(c.wind * 3);
     ru.uLight.value = 0.5 + 0.5 * c.dim + this.flash;
+    ru.uSnow.value = sWinter;
     this.rain.lines.geometry.setDrawRange(0, Math.floor(this.rain.count * 2 * Math.min(1, c.rain)));
 
     // Ground gets wet in rain and dries slowly afterwards.
-    this.wet = c.rain > 0.1 ? Math.min(1, this.wet + dt * c.rain / 40) : Math.max(0, this.wet - dt / 150);
+    this.wet = c.rain > 0.1 && sWinter < 0.5 ? Math.min(1, this.wet + dt * c.rain / 40) : Math.max(0, this.wet - dt / 150);
     if (this.terrainU) {
       this.terrainU.uWet.value = this.wet;
-      this.terrainU.uRain.value = c.rain;
+      this.terrainU.uRain.value = c.rain * (1 - sWinter);
       this.terrainU.uRainT.value = t;
       this.terrainU.uStorm.value = Math.max(c.storm, c.cloud * 0.6);
+      this.terrainU.uSnow.value = sWinter;
+      this.terrainU.uAutumn.value = sAutumn;
+      this.terrainU.uSpring.value = sSpring;
     }
+    this.seasons = { spring: sSpring, autumn: sAutumn, winter: sWinter };
     if (this.river) this.river.update(t, c.rain);
     if (this.town) this.town.wind = 0.6 + c.wind;
 

@@ -15,7 +15,7 @@ const _s = new THREE.Vector3();
 const _p = new THREE.Vector3();
 const _e = new THREE.Euler();
 const _up = new THREE.Vector3(0, 1, 0);
-export const windU = { uTime: { value: 0 }, uWind: { value: 1 } };
+export const windU = { uTime: { value: 0 }, uWind: { value: 1 }, uSnow: { value: 0 }, uAutumn: { value: 0 } };
 let vegColliders = [];
 
 export const inTown = (x, z, pad = 0) => townDist(x, z) < 4 + pad;
@@ -87,6 +87,8 @@ function createGrass(count) {
     uPush: { value: new THREE.Vector3(0, -999, 0) },
     uPush2: { value: new THREE.Vector3(0, -999, 0) },
     uWind: windU.uWind,
+    uSnow: windU.uSnow,
+    uAutumn: windU.uAutumn,
   };
   mat.onBeforeCompile = (shader) => {
     Object.assign(shader.uniforms, uniforms);
@@ -97,7 +99,15 @@ function createGrass(count) {
          uniform float uTime;
          uniform vec3 uPush;
          uniform vec3 uPush2;
-         uniform float uWind;`
+         uniform float uWind, uSnow, uAutumn;`
+      )
+      .replace(
+        '#include <color_vertex>',
+        `#include <color_vertex>
+         #ifdef USE_INSTANCING_COLOR
+         vColor = mix(vColor, vec3(0.66, 0.44, 0.16), uAutumn * 0.72);
+         vColor = mix(vColor, vec3(0.84, 0.88, 0.92), uSnow * 0.65);
+         #endif`
       )
       .replace(
         '#include <project_vertex>',

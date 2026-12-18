@@ -194,6 +194,9 @@ async function buildWorld() {
   await nextPaint();
   town = createTown(scene, quality);
   weather = new Weather({ scene, env, audio, terrainUniforms: terrain.userData.uniforms, river, town, quality });
+  weather.onSeasonChange = (season) => {
+    if (started && missions) missions.toast(`<b>${season}</b> has arrived in the valley.`, 3600);
+  };
   colliders = town.colliders;
   vegColliders = veg.colliders || [];
   hoofDust = new HoofDust(scene, quality === 'high' ? 500 : 300);
@@ -1713,6 +1716,8 @@ function updateHud(aiming) {
     }
     x = THREE.MathUtils.clamp(x, 40, window.innerWidth - 40);
     y = THREE.MathUtils.clamp(y, 70, window.innerHeight - 40);
+    if (x > window.innerWidth - 215 && y < 145) y = 145;
+    if (x < 240 && y < 110) y = 110;
     el.style.display = d > 4 ? 'block' : 'none';
     el.style.left = `${x}px`;
     el.style.top = `${y}px`;
@@ -1831,6 +1836,10 @@ function tick(fixedDt) {
   const wx = weather.update(dt, t, camera.position);
   renderer.toneMappingExposure = 0.5 * wx.exposure;
   windU.uWind.value = 0.5 + wx.wind;
+  if (weather.seasons) {
+    windU.uSnow.value = weather.seasons.winter;
+    windU.uAutumn.value = weather.seasons.autumn;
+  }
   env.update(me, dt);
   hoofDust.update(dt, env.sun.color, 0.5 + wx.wind);
   veg.update(t, me, steed.pos, camera.position, env.sunDir, env.sun.color);
