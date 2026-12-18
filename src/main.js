@@ -841,8 +841,9 @@ function setCoat(id) {
   scene.add(horse.root);
 }
 
+let resettingGame = false;
 function saveGame() {
-  if (!missions || !weather || duel?.active || fight.dead) return;
+  if (resettingGame || !missions || !weather || duel?.active || fight.dead) return;
   const data = {
     v: 1,
     savedAt: Date.now(),
@@ -1928,12 +1929,21 @@ document.getElementById('aaToggle')?.addEventListener('click', (e) => {
 });
 document.getElementById('newgame')?.addEventListener('click', (e) => {
   e.stopPropagation();
-  const hasSave = !!localStorage.getItem(SAVE_KEY);
-  if (!hasSave || confirm('Erase your saved progress (money, upgrades, horse, bounty) and start over?')) {
+  const hasAnySave = !!(localStorage.getItem(SAVE_KEY) || localStorage.getItem('ls-progress'));
+  const hasSessionProgress = started || (law && (law.bounty > 0 || law.stars > 0));
+  if (!hasAnySave || confirm('Erase all saved progress (money, upgrades, horse, quests, criminal records) and start from 0?')) {
+    resettingGame = true;
     localStorage.removeItem(SAVE_KEY);
     localStorage.removeItem('ls-progress');
-    if (hasSave) location.reload();
-    else startGame();
+    if (law) {
+      law.clear();
+      law.onChange();
+    }
+    if (hasAnySave || hasSessionProgress) location.reload();
+    else {
+      resettingGame = false;
+      startGame();
+    }
   }
 });
 $('ending')?.addEventListener('click', () => $('ending').classList.remove('show'));
