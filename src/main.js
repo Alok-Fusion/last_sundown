@@ -160,7 +160,7 @@ function setLoadProgress(pct, stage) {
   const pc = $('loadPct');
   if (fill) fill.style.width = `${pct}%`;
   if (st) st.textContent = stage;
-  if (pc) pc.textContent = `${pct}% · ${Math.max(0, 100 - pct)}% remaining`;
+  if (pc) pc.textContent = `${pct}%`;
 }
 const nextPaint = () => new Promise((r) => requestAnimationFrame(() => r()));
 
